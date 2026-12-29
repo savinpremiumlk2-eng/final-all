@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /platform-owner
+Disallow: /dashboard
+Disallow: /manager
+Disallow: /teacher
+Disallow: /card-marker
+Disallow: /portal
+Disallow: /onboarding
