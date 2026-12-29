@@ -818,6 +818,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [],
   );
 
+  const pushToast = useCallback((message: string, tone: ToastItem['tone'] = 'success') => {
+    const id = `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const translated = translateText(message, languageRef.current);
+    setToasts((prev) => [...prev.slice(-3), { id, message: translated, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 3600);
+  }, []);
+
   const setLanguage = useCallback((lang: Language) => {
     userLanguageTouchedRef.current = true;
     languageRef.current = lang;
@@ -1027,7 +1036,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (pathname === '/platform-owner' || hash === 'platform-owner') {
         setAreaState('platform-owner');
       } else if (pathname === '/login' || hash === 'login' || pathname === '/staff-login' || hash === 'staff-login') {
-        setAreaState('auth');
+        if (!staffSessionTokenRef.current) {
+          setAreaState('auth');
+        }
       }
     };
     window.addEventListener('hashchange', handleRouteSync);
@@ -1359,21 +1370,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       setAuthReady(true);
+      if (staffLoginInProgressRef.current) {
+        if (user) setFirebaseUser(user);
+        authCheckDoneRef.current = true;
+        finishRestorationCheck();
+        return;
+      }
       if (!user) {
         cloudHydratedUidRef.current = null;
         lastSyncedMapRef.current = {};
         setCloudSyncError(null);
         setCloudSyncStatus('local');
+        staffSessionTokenRef.current = null;
+        staffAccountRef.current = null;
+        staffWorkspaceRef.current = null;
         setStaffSessionToken(null);
         setStaffOwnerUid(null);
         setStaffAccount(null);
         setStaffInstitution(null);
         setStaffWorkspace(null);
-        authCheckDoneRef.current = true;
-        finishRestorationCheck();
-        return;
-      }
-      if (staffLoginInProgressRef.current) {
         authCheckDoneRef.current = true;
         finishRestorationCheck();
         return;
@@ -1434,16 +1449,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         if (binding && binding.ownerUid) {
+          if (staffLoginInProgressRef.current) {
+            authCheckDoneRef.current = true;
+            finishRestorationCheck();
+            return;
+          }
           if (binding.status !== 'active') {
             clearSavedSessionState();
             await signOut(auth).catch(() => {});
             staffSessionTokenRef.current = null;
+            staffAccountRef.current = null;
+            staffWorkspaceRef.current = null;
             setStaffSessionToken(null);
             setStaffOwnerUid(null);
             setStaffAccount(null);
             setStaffInstitution(null);
             setStaffWorkspace(null);
             setHoldState(null);
+            setAreaState('auth');
+            pushToast('This staff account has been disabled or rotated by the owner.', 'error');
             authCheckDoneRef.current = true;
             finishRestorationCheck();
             return;
@@ -1452,17 +1476,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const loginSnap = await fsGetDoc(
               fsDoc(firestore, 'users', binding.ownerUid, 'staffLogins', binding.accountId),
             );
+            // Ignore empty local-cache snapshots during reconnect; do not force signOut on stale cache
+            if (!loginSnap.exists() && loginSnap.metadata.fromCache) {
+              authCheckDoneRef.current = true;
+              finishRestorationCheck();
+              return;
+            }
             const acc = loginSnap.exists() ? (loginSnap.data() as CloudStaffAccount) : null;
-            if (!acc || acc.status !== 'active') {
+            if (!acc || acc.status !== 'active' || (acc.authUid && acc.authUid !== user.uid)) {
               clearSavedSessionState();
               await signOut(auth).catch(() => {});
               staffSessionTokenRef.current = null;
+              staffAccountRef.current = null;
+              staffWorkspaceRef.current = null;
               setStaffSessionToken(null);
               setStaffOwnerUid(null);
               setStaffAccount(null);
               setStaffInstitution(null);
               setStaffWorkspace(null);
               setHoldState(null);
+              setAreaState('auth');
+              pushToast(
+                !acc
+                  ? 'Staff login record was removed or updated. Please sign in again.'
+                  : acc.status !== 'active'
+                  ? 'This staff account has been disabled by the owner.'
+                  : 'Your staff password was updated. Please sign in again.',
+                'error',
+              );
               authCheckDoneRef.current = true;
               finishRestorationCheck();
               return;
@@ -1478,12 +1519,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 clearSavedSessionState();
                 await signOut(auth).catch(() => {});
                 staffSessionTokenRef.current = null;
+                staffAccountRef.current = null;
+                staffWorkspaceRef.current = null;
                 setStaffSessionToken(null);
                 setStaffOwnerUid(null);
                 setStaffAccount(null);
                 setStaffInstitution(null);
                 setStaffWorkspace(null);
                 setHoldState(null);
+                setAreaState('auth');
+                pushToast('This device has been blocked by the Institution Owner.', 'error');
                 authCheckDoneRef.current = true;
                 finishRestorationCheck();
                 return;
@@ -1494,6 +1539,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const staffTargetArea: AppArea =
               acc.role === 'card_marker' ? 'card-marker' : acc.role === 'manager' ? 'manager' : 'teacher';
             staffSessionTokenRef.current = 'firebase-direct';
+            staffAccountRef.current = acc;
+            staffWorkspaceRef.current = ws;
             setHoldState(null);
             setStaffSessionToken('firebase-direct');
             setStaffOwnerUid(binding.ownerUid);
@@ -1514,6 +1561,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (savedArea !== 'public' || areaRef.current === 'auth' || areaRef.current === 'staff-login') {
               setAreaState(staffTargetArea);
               saveLastArea(staffTargetArea);
+              if (typeof window !== 'undefined') {
+                const path = window.location.pathname.replace(/\/+$/, '');
+                const hash = window.location.hash.replace('#', '');
+                if (path === '/login' || path === '/staff-login' || hash === 'login' || hash === 'staff-login') {
+                  window.history.replaceState(null, '', '/');
+                }
+              }
             }
           } catch {
             // Keep existing Firebase session alive on transient network failure; never force signOut
@@ -1525,16 +1579,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         // Never fall through to Tuition Centre Owner restoration/hold for a staff Auth user
         if (isStaffAuthEmail) {
-          if (!staffBindingLookupFailed) {
-            clearSavedSessionState();
-            await signOut(auth).catch(() => {});
-            staffSessionTokenRef.current = null;
-            setStaffSessionToken(null);
-            setStaffOwnerUid(null);
-            setStaffAccount(null);
-            setStaffInstitution(null);
-            setStaffWorkspace(null);
-            setHoldState(null);
+          if (!staffBindingLookupFailed && !staffLoginInProgressRef.current) {
+            // Double-check once in case staffUsers doc was just written/updated
+            await new Promise((r) => setTimeout(r, 400));
+            const retryBinding = await getStaffUserBinding(user.uid).catch(() => null);
+            if (!retryBinding && !staffLoginInProgressRef.current) {
+              clearSavedSessionState();
+              await signOut(auth).catch(() => {});
+              staffSessionTokenRef.current = null;
+              staffAccountRef.current = null;
+              staffWorkspaceRef.current = null;
+              setStaffSessionToken(null);
+              setStaffOwnerUid(null);
+              setStaffAccount(null);
+              setStaffInstitution(null);
+              setStaffWorkspace(null);
+              setHoldState(null);
+              setAreaState('auth');
+              pushToast('Staff account access record not found. Ask your Institution Owner to check Staff & Logins.', 'error');
+            }
           }
           authCheckDoneRef.current = true;
           finishRestorationCheck();
@@ -1565,7 +1628,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })();
     });
     return unsubscribe;
-  }, [applyAccountPreferences, exchangeGoogleTokenForOwnerSession, finishRestorationCheck, hydrateFromFirestore]);
+  }, [applyAccountPreferences, exchangeGoogleTokenForOwnerSession, finishRestorationCheck, hydrateFromFirestore, pushToast]);
 
   const flushWorkspaceToFirestore = useCallback(async (uid: string) => {
     const user = auth.currentUser;
@@ -1825,11 +1888,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAreaState(next);
     saveLastArea(next);
     if (typeof window !== 'undefined') {
+      const path = window.location.pathname.replace(/\/+$/, '');
+      const hash = window.location.hash.replace('#', '');
       if (next === 'platform-owner') {
         window.history.replaceState(null, '', '/platform-owner');
       } else if (
-        window.location.pathname === '/platform-owner' ||
-        window.location.pathname === '/staff-login'
+        next !== 'auth' &&
+        next !== 'staff-login' &&
+        (path === '/platform-owner' ||
+          path === '/staff-login' ||
+          path === '/login' ||
+          hash === 'login' ||
+          hash === 'staff-login')
       ) {
         window.history.replaceState(null, '', '/');
       }
@@ -1843,15 +1913,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       dbRef.current = next;
       return next;
     });
-  }, []);
-
-  const pushToast = useCallback((message: string, tone: ToastItem['tone'] = 'success') => {
-    const id = `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const translated = translateText(message, languageRef.current);
-    setToasts((prev) => [...prev.slice(-3), { id, message: translated, tone }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 3600);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -2376,12 +2437,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         const ws = await loadOwnerWorkspaceForStaffCloud(indexEntry.ownerUid);
 
+        const nextStaffAccount = {
+          ...acc,
+          approvedDevices: updatedDevices,
+          lastLoginAt: nowIso,
+          lastLoginDevice: deviceLabel,
+        };
         staffSessionTokenRef.current = 'firebase-direct';
+        staffAccountRef.current = nextStaffAccount;
         staffWorkspaceRef.current = ws;
         setHoldState(null);
         setStaffSessionToken('firebase-direct');
         setStaffOwnerUid(indexEntry.ownerUid);
-        setStaffAccount({ ...acc, approvedDevices: updatedDevices, lastLoginAt: nowIso, lastLoginDevice: deviceLabel });
+        setStaffAccount(nextStaffAccount);
         setStaffInstitution({
           id: indexEntry.ownerUid,
           institutionCode: acc.institutionCode || String(ws.settings.institutionCode || ''),
@@ -2408,6 +2476,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: true, role: acc.role };
       } catch (err) {
         if (signedInStaff) {
+          staffSessionTokenRef.current = null;
+          staffAccountRef.current = null;
+          staffWorkspaceRef.current = null;
           await signOut(auth).catch(() => {});
         }
         if (isRulesPermissionError(err)) {
@@ -2465,6 +2536,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     clearSavedSessionState();
     await signOut(auth).catch(() => {});
     staffSessionTokenRef.current = null;
+    staffAccountRef.current = null;
     staffWorkspaceRef.current = null;
     setStaffSessionToken(null);
     setStaffOwnerUid(null);
