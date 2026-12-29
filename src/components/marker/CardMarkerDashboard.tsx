@@ -82,6 +82,8 @@ export const CardMarkerDashboard: React.FC = () => {
     setAutoPrintReceipts,
     markAttendanceOnPayment: alsoMarkAttendance,
     setMarkAttendanceOnPayment,
+    ignoreNotPaid,
+    setIgnoreNotPaid,
     tr,
   } = useApp();
 
@@ -339,7 +341,8 @@ export const CardMarkerDashboard: React.FC = () => {
         const isFree = Boolean(student.freeCard || discountPct >= 100);
         const isPaid = Boolean(getCurrentMonthPayment(student.id, cls.id));
         const activePass = findActiveGatePass(student, cls.id, scanDate);
-        if (!isFree && !isPaid && !activePass) {
+        const isUnpaidStudent = !isFree && !isPaid && !activePass;
+        if (isUnpaidStudent && !ignoreNotPaid) {
           speakNotPaid(muted);
           try {
             if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -356,6 +359,16 @@ export const CardMarkerDashboard: React.FC = () => {
           setAutoClearDeadline(null);
           setSecondsLeft(0);
           return;
+        }
+        if (isUnpaidStudent && ignoreNotPaid) {
+          speakNotPaid(muted);
+          try {
+            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+              navigator.vibrate([80, 40, 80, 40, 120]);
+            }
+          } catch {
+            // ignore unsupported browsers
+          }
         }
         const record: AttendanceRecord = {
           id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -381,13 +394,23 @@ export const CardMarkerDashboard: React.FC = () => {
           resetAutoClearTimer();
           return;
         }
-        notifyResult(
-          'success',
-          activePass ? `${tr('Marked Present')} (${activePass.label})` : tr('Marked Present'),
-          `${student.name} · ${cls.title}`,
-        );
-        resetAutoClearTimer();
-        pushToast(`${student.name} marked present for ${cls.title}.`, 'success');
+        if (isUnpaidStudent && ignoreNotPaid) {
+          setFeedback({
+            tone: 'error',
+            title: tr('NOT PAID — ATTENDANCE MARKED'),
+            subtitle: `${student.name} · ${cls.title} (${tr('Fee not paid — ignored by setting')})`,
+          });
+          resetAutoClearTimer();
+          pushToast(`NOT PAID: ${student.name} marked present for ${cls.title}.`, 'warning');
+        } else {
+          notifyResult(
+            'success',
+            activePass ? `${tr('Marked Present')} (${activePass.label})` : tr('Marked Present'),
+            `${student.name} · ${cls.title}`,
+          );
+          resetAutoClearTimer();
+          pushToast(`${student.name} marked present for ${cls.title}.`, 'success');
+        }
       } catch (err) {
         notifyResult('error', err instanceof Error ? err.message : tr('Could not mark attendance'), cls.title);
         resetAutoClearTimer();
@@ -400,6 +423,7 @@ export const CardMarkerDashboard: React.FC = () => {
       attendance,
       cameraActive,
       getCurrentMonthPayment,
+      ignoreNotPaid,
       muted,
       notifyResult,
       pushToast,
@@ -753,8 +777,8 @@ export const CardMarkerDashboard: React.FC = () => {
             }
             setFeedback({
               tone: 'error',
-              title: tr('NOT PAID — DO NOT ENTER'),
-              subtitle: `${student.name} · ${unpaidClasses.length} ${tr(unpaidClasses.length === 1 ? 'class NOT PAID for' : 'classes NOT PAID for')} ${currentMonth}.`,
+              title: ignoreNotPaid ? tr('NOT PAID — MARK ALLOWED') : tr('NOT PAID — DO NOT ENTER'),
+              subtitle: `${student.name} · ${unpaidClasses.length} ${tr(unpaidClasses.length === 1 ? 'class NOT PAID for' : 'classes NOT PAID for')} ${currentMonth}.${ignoreNotPaid ? ` (${tr('Ignore Not Paid is ON')})` : ''}`,
             });
             setAutoClearDeadline(null);
             setSecondsLeft(0);
@@ -811,7 +835,7 @@ export const CardMarkerDashboard: React.FC = () => {
         focusScannerInput();
       }
     },
-    [classFilterId, classes, currentMonth, findStudent, focusScannerInput, getCurrentMonthPayment, handleMarkAttendance, muted, notifyResult, resetAutoClearTimer, section, tr],
+    [classFilterId, classes, currentMonth, findStudent, focusScannerInput, getCurrentMonthPayment, handleMarkAttendance, ignoreNotPaid, muted, notifyResult, resetAutoClearTimer, section, tr],
   );
 
   const handleManualChange = (value: string) => {
@@ -1162,6 +1186,37 @@ export const CardMarkerDashboard: React.FC = () => {
               );
             }
             if (needsPay) {
+              if (ignoreNotPaid) {
+                return (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(busyKey)}
+                      onClick={() => {
+                        unlockScanAudio();
+                        void handleMarkAttendance(student, cls);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-black rounded-xl bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-60 whitespace-nowrap min-h-[42px] shadow-sm"
+                    >
+                      <ClipboardCheck className="w-4 h-4" />
+                      {isAttBusy ? tr('Marking...') : tr('Mark Present (Not Paid)')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        unlockScanAudio();
+                        setSection('payment');
+                        setClassFilterId(cls.id);
+                        setSelectedStudentId(student.id);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl border border-red-300 bg-white text-red-700 hover:bg-red-50 whitespace-nowrap min-h-[42px]"
+                    >
+                      <Wallet className="w-3.5 h-3.5" />
+                      {tr('Pay Fee')}
+                    </button>
+                  </div>
+                );
+              }
               return (
                 <button
                   type="button"
@@ -2534,6 +2589,49 @@ export const CardMarkerDashboard: React.FC = () => {
                     >
                       <ClipboardCheck className="w-3.5 h-3.5" />
                       {alsoMarkAttendance ? tr('Enabled') : tr('Disabled')}
+                    </button>
+                  </div>
+
+                  <div className="py-3 last:pb-0 flex items-center justify-between gap-4">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div
+                        className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
+                          ignoreNotPaid
+                            ? 'border-amber-300 bg-amber-50 text-amber-700'
+                            : 'border-slate-200 bg-slate-50 text-[#64748B]'
+                        }`}
+                      >
+                        <AlertTriangle className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-[#0F172A]">{tr('Ignore Not Paid (Mark Attendance Anyway)')}</p>
+                        <p className="text-xs text-[#64748B] mt-0.5">
+                          {ignoreNotPaid
+                            ? tr('Unpaid students still show a NOT PAID warning alert, but attendance IS marked.')
+                            : tr('Strictly block attendance marking for unpaid students unless they have a free card or day pass.')}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={ignoreNotPaid}
+                      onClick={() => {
+                        const next = !ignoreNotPaid;
+                        setIgnoreNotPaid(next);
+                        pushToast(
+                          `${tr('Ignore Not Paid')}: ${next ? tr('Enabled') : tr('Disabled')}`,
+                          next ? 'warning' : 'info',
+                        );
+                      }}
+                      className={`shrink-0 inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-bold transition-colors min-h-[38px] ${
+                        ignoreNotPaid
+                          ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                          : 'border-slate-300 bg-white text-[#475569] hover:bg-slate-50'
+                      }`}
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      {ignoreNotPaid ? tr('Enabled') : tr('Disabled')}
                     </button>
                   </div>
                 </div>

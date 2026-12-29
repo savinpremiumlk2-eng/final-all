@@ -53,7 +53,7 @@ const triggerHaptic = (pattern: number | number[]) => {
 };
 
 export const AttendanceScannerModule: React.FC = () => {
-  const { db, updateDb, flushCloudSyncNow, pushToast, setDashboardSection, soundMuted: muted, tr } = useApp();
+  const { db, updateDb, flushCloudSyncNow, pushToast, setDashboardSection, soundMuted: muted, ignoreNotPaid, tr } = useApp();
   const [deskMode, setDeskMode] = useState<'scan' | 'rollcall' | 'followup' | 'passes'>('scan');
   const [selectedClassId, setSelectedClassId] = useState<string>(() => db.classes[0]?.id ?? 'all');
   const [method, setMethod] = useState<AttendanceRecord['method']>('QR');
@@ -100,7 +100,7 @@ export const AttendanceScannerModule: React.FC = () => {
     name: string;
     photoUrl: string;
     classTitle?: string;
-    status: 'recorded' | 'duplicate' | 'error' | 'fee_hold';
+    status: 'recorded' | 'duplicate' | 'error' | 'fee_hold' | 'fee_hold_marked';
     message: string;
     time: string;
     passLabel?: string;
@@ -377,25 +377,29 @@ export const AttendanceScannerModule: React.FC = () => {
       window.setTimeout(() => recentMarkLockRef.current.delete(lockKey), 900);
 
       const usedMethod = overrideMethod ?? method;
-      // Strict hard block: NEVER mark an unpaid student present/late without a free card or active single-class pass
+      // Unpaid fee check: block strictly unless Owner enabled "Ignore Not Paid" in Settings
+      let unpaidWarningDue = 0;
       if (targetStatus !== 'absent' && !activePass) {
         const payCheck = checkUnpaidForClass(student, cls.id);
         if (payCheck.unpaid) {
           speakNotPaid(muted);
           triggerHaptic([80, 40, 80, 40, 120]);
-          setAutoClearDeadline(null);
-          setSecondsLeft(0);
-          setLastResult({
-            studentId: student.id,
-            name: student.name,
-            photoUrl: student.photoUrl,
-            classTitle: cls.title,
-            status: 'fee_hold',
-            message: `${tr('NOT PAID')} — ${formatLkr(payCheck.dueTotal)} ${tr('due. Do not mark!')}`,
-            time: nowTime,
-          });
-          pushToast(`NOT PAID! ${student.name} blocked from ${cls.title}.`, 'error');
-          return;
+          if (!ignoreNotPaid) {
+            setAutoClearDeadline(null);
+            setSecondsLeft(0);
+            setLastResult({
+              studentId: student.id,
+              name: student.name,
+              photoUrl: student.photoUrl,
+              classTitle: cls.title,
+              status: 'fee_hold',
+              message: `${tr('NOT PAID')} — ${formatLkr(payCheck.dueTotal)} ${tr('due. Do not mark!')}`,
+              time: nowTime,
+            });
+            pushToast(`NOT PAID! ${student.name} blocked from ${cls.title}.`, 'error');
+            return;
+          }
+          unpaidWarningDue = payCheck.dueTotal;
         }
       }
       const newRecordId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -454,36 +458,53 @@ export const AttendanceScannerModule: React.FC = () => {
       }
 
       if (deskMode === 'scan') {
-        playScanSound('success', muted);
-        triggerHaptic(40);
+        if (unpaidWarningDue === 0) {
+          playScanSound('success', muted);
+          triggerHaptic(40);
+        }
         resetAutoClearTimer();
       }
 
-      setLastResult({
-        recordId: newRecordId,
-        studentId: student.id,
-        name: student.name,
-        photoUrl: student.photoUrl,
-        classTitle: cls.title,
-        status: 'recorded',
-        passLabel: activePass?.label,
-        message: activePass
-          ? `${tr('Allowed via')} ${activePass.label} (${tr('valid until')} ${activePass.validUntil})`
-          : `${tr(targetStatus === 'late' ? 'Marked Late' : targetStatus === 'absent' ? 'Marked Absent' : 'Checked in')} — ${cls.title} (${tr(usedMethod)}).`,
-        time: nowTime,
-      });
-      pushToast(
-        activePass
-          ? `${student.name} allowed free via ${activePass.label}.`
-          : `Marked ${student.name} ${targetStatus} for ${cls.title}.`,
-        'success',
-      );
+      if (unpaidWarningDue > 0) {
+        setLastResult({
+          recordId: newRecordId,
+          studentId: student.id,
+          name: student.name,
+          photoUrl: student.photoUrl,
+          classTitle: cls.title,
+          status: 'fee_hold_marked',
+          message: `${tr('NOT PAID')} (${formatLkr(unpaidWarningDue)} ${tr('due')}) — ${tr('Attendance marked.')}`,
+          time: nowTime,
+        });
+        pushToast(`NOT PAID: ${student.name} marked ${targetStatus} for ${cls.title}.`, 'warning');
+      } else {
+        setLastResult({
+          recordId: newRecordId,
+          studentId: student.id,
+          name: student.name,
+          photoUrl: student.photoUrl,
+          classTitle: cls.title,
+          status: 'recorded',
+          passLabel: activePass?.label,
+          message: activePass
+            ? `${tr('Allowed via')} ${activePass.label} (${tr('valid until')} ${activePass.validUntil})`
+            : `${tr(targetStatus === 'late' ? 'Marked Late' : targetStatus === 'absent' ? 'Marked Absent' : 'Checked in')} — ${cls.title} (${tr(usedMethod)}).`,
+          time: nowTime,
+        });
+        pushToast(
+          activePass
+            ? `${student.name} allowed free via ${activePass.label}.`
+            : `Marked ${student.name} ${targetStatus} for ${cls.title}.`,
+          'success',
+        );
+      }
     },
     [
       cameraActive,
       classById,
       db.attendance,
       deskMode,
+      ignoreNotPaid,
       markStatusMode,
       method,
       muted,
@@ -541,7 +562,7 @@ export const AttendanceScannerModule: React.FC = () => {
         if (payCheck.activePass) {
           // Active single-class free gate pass grants entry with green success beep
           markAttendanceForClass(student.id, selectedClassId, sourceMethod, undefined, undefined, payCheck.activePass);
-        } else if (payCheck.unpaid && !already) {
+        } else if (payCheck.unpaid && !already && !ignoreNotPaid) {
           speakNotPaid(muted);
           triggerHaptic([80, 40, 80, 40, 120]);
           setAutoClearDeadline(null);
@@ -567,7 +588,7 @@ export const AttendanceScannerModule: React.FC = () => {
           const payCheck = checkUnpaidForClass(student, singleCls.id);
           if (payCheck.activePass) {
             markAttendanceForClass(student.id, singleCls.id, sourceMethod, undefined, undefined, payCheck.activePass);
-          } else if (payCheck.unpaid && !already) {
+          } else if (payCheck.unpaid && !already && !ignoreNotPaid) {
             speakNotPaid(muted);
             triggerHaptic([80, 40, 80, 40, 120]);
             setAutoClearDeadline(null);
@@ -601,10 +622,17 @@ export const AttendanceScannerModule: React.FC = () => {
               name: student.name,
               photoUrl: student.photoUrl,
               status: 'fee_hold',
-              message: `${tr('NOT PAID')} — ${unpaidClasses.length} ${tr(unpaidClasses.length === 1 ? 'class NOT PAID' : 'classes NOT PAID')} (${formatLkr(totalDue)}).`,
+              message: ignoreNotPaid
+                ? `${tr('NOT PAID')} — ${unpaidClasses.length} ${tr(unpaidClasses.length === 1 ? 'class NOT PAID' : 'classes NOT PAID')} (${formatLkr(totalDue)}). ${tr('Select a class below to mark attendance.')}`
+                : `${tr('NOT PAID')} — ${unpaidClasses.length} ${tr(unpaidClasses.length === 1 ? 'class NOT PAID' : 'classes NOT PAID')} (${formatLkr(totalDue)}).`,
               time: nowTime,
             });
-            pushToast(`NOT PAID! ${student.name} has unpaid class fees.`, 'error');
+            pushToast(
+              ignoreNotPaid
+                ? `NOT PAID: ${student.name} has unpaid class fees (you can still mark attendance).`
+                : `NOT PAID! ${student.name} has unpaid class fees.`,
+              ignoreNotPaid ? 'warning' : 'error',
+            );
           } else {
             playScanSound('success', muted);
             triggerHaptic(30);
@@ -632,6 +660,7 @@ export const AttendanceScannerModule: React.FC = () => {
       classById,
       db.attendance,
       db.classes,
+      ignoreNotPaid,
       markAttendanceForClass,
       muted,
       pushToast,
@@ -1993,7 +2022,9 @@ export const AttendanceScannerModule: React.FC = () => {
               {/* Compact controls — hidden on mobile while camera is actively scanning to reduce distractions */}
               <div className={`${cameraActive ? 'hidden sm:flex' : 'flex'} flex-wrap items-center justify-between gap-2`}>
                 <span className="text-[11px] font-semibold text-[#B45309]">
-                  {tr('Unpaid students are blocked unless given a class-specific gate pass.')}
+                  {ignoreNotPaid
+                    ? tr('Ignore Not Paid is ON (Settings) — unpaid students show a warning, but attendance is marked.')
+                    : tr('Unpaid students are blocked unless given a class-specific gate pass.')}
                 </span>
 
                 <div className="flex items-center gap-2">
@@ -2035,7 +2066,7 @@ export const AttendanceScannerModule: React.FC = () => {
             {(activeStudent || lastResult) && (
               <div
                 className={`rounded-2xl p-4 sm:p-5 space-y-4 shadow-sm border-2 animate-view-in ${
-                  lastResult?.status === 'fee_hold'
+                  lastResult?.status === 'fee_hold' || lastResult?.status === 'fee_hold_marked'
                     ? 'bg-red-50 border-red-600'
                     : activeStudent && activeStudentUnpaidInvoices.length > 0 && lastResult?.status !== 'recorded'
                     ? 'bg-red-50/70 border-red-500'
@@ -2047,21 +2078,40 @@ export const AttendanceScannerModule: React.FC = () => {
                 }`}
               >
                 {/* BIG BRIGHT RED NOT PAID ALERT BANNER */}
-                {lastResult?.status === 'fee_hold' && (
+                {(lastResult?.status === 'fee_hold' || lastResult?.status === 'fee_hold_marked') && (
                   <div className="rounded-xl bg-red-600 text-white px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
                     <div className="flex items-center gap-3 min-w-0">
                       <XCircle className="w-8 h-8 shrink-0" />
                       <div className="min-w-0">
                         <p className="text-lg sm:text-xl font-black uppercase tracking-wide leading-tight">
-                          {tr('NOT PAID — DO NOT ENTER')}
+                          {lastResult.status === 'fee_hold_marked'
+                            ? tr('NOT PAID — ATTENDANCE MARKED')
+                            : ignoreNotPaid
+                            ? tr('NOT PAID — SELECT CLASS TO MARK')
+                            : tr('NOT PAID — DO NOT ENTER')}
                         </p>
                         <p className="text-xs sm:text-sm font-semibold text-red-100">
-                          {lastResult.classTitle ? `${lastResult.classTitle} · ` : ''}{tr('Attendance was NOT marked.')}
+                          {lastResult.classTitle ? `${lastResult.classTitle} · ` : ''}
+                          {lastResult.status === 'fee_hold_marked'
+                            ? tr('Fee not paid, but attendance was marked (Ignore Not Paid is ON).')
+                            : ignoreNotPaid
+                            ? lastResult.message
+                            : tr('Attendance was NOT marked.')}
                         </p>
                       </div>
                     </div>
-                    {activeStudent && (
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {lastResult.status === 'fee_hold_marked' && lastResult.recordId && (
+                        <button
+                          type="button"
+                          onClick={() => undoAttendanceRecord(lastResult.recordId!)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-red-800/80 hover:bg-red-900 text-white text-xs font-bold whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          {tr('Undo')}
+                        </button>
+                      )}
+                      {activeStudent && (
                         <button
                           type="button"
                           onClick={() =>
@@ -2076,8 +2126,8 @@ export const AttendanceScannerModule: React.FC = () => {
                           <Ticket className="w-3.5 h-3.5" />
                           {tr('Edit / Day Pass')}
                         </button>
-                      </div>
-                    )}
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -2099,7 +2149,7 @@ export const AttendanceScannerModule: React.FC = () => {
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    {lastResult && lastResult.status !== 'fee_hold' && (
+                    {lastResult && lastResult.status !== 'fee_hold' && lastResult.status !== 'fee_hold_marked' && (
                       <span
                         className={`inline-flex items-center gap-1 text-xs font-bold ${
                           lastResult.status === 'recorded'
@@ -2312,7 +2362,20 @@ export const AttendanceScannerModule: React.FC = () => {
                                 <Check className="w-3.5 h-3.5" /> {checkedIn.time}
                               </span>
                             ) : isBlocked ? (
-                              <div className="flex items-center gap-1.5 shrink-0">
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                {ignoreNotPaid && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      unlockScanAudio();
+                                      markAttendanceForClass(activeStudent.id, cls.id);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-extrabold rounded-lg bg-amber-600 hover:bg-amber-700 text-white whitespace-nowrap"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                    {tr('Mark Present (Not Paid)')}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -2327,28 +2390,30 @@ export const AttendanceScannerModule: React.FC = () => {
                                   <Ticket className="w-3.5 h-3.5" />
                                   {tr('Day Pass')}
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    unlockScanAudio();
-                                    speakNotPaid(muted);
-                                    triggerHaptic([80, 40, 80, 40, 120]);
-                                    setSelectedClassId(cls.id);
-                                    setAutoClearDeadline(null);
-                                    setLastResult({
-                                      studentId: activeStudent.id,
-                                      name: activeStudent.name,
-                                      photoUrl: activeStudent.photoUrl,
-                                      classTitle: cls.title,
-                                      status: 'fee_hold',
-                                      message: `${tr('NOT PAID')} — ${formatLkr(classDue)} ${tr('due. Do not mark!')}`,
-                                      time: getSriLankaTime(),
-                                    });
-                                  }}
-                                  className="px-3 py-1.5 text-xs font-extrabold rounded-lg bg-red-600 hover:bg-red-700 text-white whitespace-nowrap"
-                                >
-                                  {tr('NOT PAID')}
-                                </button>
+                                {!ignoreNotPaid && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      unlockScanAudio();
+                                      speakNotPaid(muted);
+                                      triggerHaptic([80, 40, 80, 40, 120]);
+                                      setSelectedClassId(cls.id);
+                                      setAutoClearDeadline(null);
+                                      setLastResult({
+                                        studentId: activeStudent.id,
+                                        name: activeStudent.name,
+                                        photoUrl: activeStudent.photoUrl,
+                                        classTitle: cls.title,
+                                        status: 'fee_hold',
+                                        message: `${tr('NOT PAID')} — ${formatLkr(classDue)} ${tr('due. Do not mark!')}`,
+                                        time: getSriLankaTime(),
+                                      });
+                                    }}
+                                    className="px-3 py-1.5 text-xs font-extrabold rounded-lg bg-red-600 hover:bg-red-700 text-white whitespace-nowrap"
+                                  >
+                                    {tr('NOT PAID')}
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               <div className="flex items-center gap-1.5 shrink-0">

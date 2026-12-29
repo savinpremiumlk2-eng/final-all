@@ -2,22 +2,28 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Ban,
+  BookOpen,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
   Copy,
   Edit2,
   ExternalLink,
+  Eye,
+  GraduationCap,
   KeyRound,
   Loader2,
   Lock,
   Plus,
   Power,
   RefreshCw,
+  Search,
   ShieldCheck,
   Smartphone,
   Trash2,
   Unlock,
   Users,
+  Wallet,
 } from 'lucide-react';
 import firestoreRulesText from '../../../firestore.rules?raw';
 import { useApp } from '../../data/dataService';
@@ -32,7 +38,14 @@ import {
   updateStaffLoginCloud,
   type CloudStaffAccount,
 } from '../../lib/firebaseStaff';
-import { formatLkr } from '../../utils/logic';
+import {
+  computeTeacherAnalytics,
+  findActiveGatePass,
+  formatLkr,
+  getSriLankaDate,
+  getSriLankaMonth,
+  type TeacherAnalyticsSummary,
+} from '../../utils/logic';
 import { Avatar, ConfirmDialog, EmptyState, Modal, StatusLabel } from '../ui/SharedUI';
 import type { StaffAccount, StaffMember, StaffRole, StaffSecurityLog, Teacher } from '../../types';
 
@@ -149,12 +162,127 @@ export const TeachersModule: React.FC = () => {
     setDeleteTarget(null);
   };
 
+  const [detailTeacherId, setDetailTeacherId] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<'classes' | 'payments' | 'attendance' | 'students'>('classes');
+  const [detailClassFilter, setDetailClassFilter] = useState('All');
+  const [detailMonthFilter, setDetailMonthFilter] = useState('All');
+  const [detailAttStatus, setDetailAttStatus] = useState('All');
+  const [detailSearch, setDetailSearch] = useState('');
+
+  const currentMonth = getSriLankaMonth();
+  const todaySl = getSriLankaDate();
+
+  const teacherStatsMap = useMemo(() => {
+    const map = new Map<string, TeacherAnalyticsSummary>();
+    for (const t of db.teachers) {
+      const teacherClasses = db.classes.filter((c) => c.teacherId === t.id);
+      map.set(
+        t.id,
+        computeTeacherAnalytics({
+          teacherClasses,
+          teacher: t,
+          students: db.students,
+          payments: db.payments,
+          invoices: db.invoices,
+          attendance: db.attendance,
+          month: currentMonth,
+        }),
+      );
+    }
+    return map;
+  }, [db.teachers, db.classes, db.students, db.payments, db.invoices, db.attendance, currentMonth]);
+
+  const studentById = useMemo(() => {
+    const map = new Map(db.students.map((s) => [s.id, s]));
+    return map;
+  }, [db.students]);
+
+  const detailTeacher = useMemo(
+    () => (detailTeacherId ? db.teachers.find((t) => t.id === detailTeacherId) || null : null),
+    [db.teachers, detailTeacherId],
+  );
+  const detailStats = detailTeacher ? teacherStatsMap.get(detailTeacher.id) || null : null;
+
+  const openTeacherDetails = (t: Teacher) => {
+    setDetailTeacherId(t.id);
+    setDetailTab('classes');
+    setDetailClassFilter('All');
+    setDetailMonthFilter('All');
+    setDetailAttStatus('All');
+    setDetailSearch('');
+  };
+
+  const detailClassTitle = (cid: string) =>
+    db.classes.find((c) => c.id === cid)?.title || cid;
+
+  const detailAvailableMonths = useMemo(() => {
+    if (!detailStats) return [];
+    const months = new Set<string>();
+    for (const p of detailStats.payments) {
+      if (p.month) months.add(p.month);
+    }
+    return Array.from(months).sort((a, b) => b.localeCompare(a));
+  }, [detailStats]);
+
+  const detailFilteredPayments = useMemo(() => {
+    if (!detailStats) return [];
+    const q = detailSearch.trim().toLowerCase();
+    return detailStats.payments.filter((p) => {
+      if (detailClassFilter !== 'All' && p.resolvedClassId !== detailClassFilter) return false;
+      if (detailMonthFilter !== 'All' && p.month !== detailMonthFilter) return false;
+      if (!q) return true;
+      const st = studentById.get(p.studentId);
+      return (
+        p.receiptNo.toLowerCase().includes(q) ||
+        p.studentId.toLowerCase().includes(q) ||
+        (st?.name.toLowerCase().includes(q) ?? false) ||
+        p.month.toLowerCase().includes(q)
+      );
+    });
+  }, [detailStats, detailClassFilter, detailMonthFilter, detailSearch, studentById]);
+
+  const detailFilteredPaymentsTotal = useMemo(
+    () => detailFilteredPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0),
+    [detailFilteredPayments],
+  );
+
+  const detailFilteredAttendance = useMemo(() => {
+    if (!detailStats) return [];
+    const q = detailSearch.trim().toLowerCase();
+    return detailStats.attendance.filter((a) => {
+      if (detailClassFilter !== 'All' && a.classId !== detailClassFilter) return false;
+      if (detailAttStatus !== 'All' && a.status !== detailAttStatus) return false;
+      if (!q) return true;
+      const st = studentById.get(a.studentId);
+      return (
+        a.studentId.toLowerCase().includes(q) ||
+        (st?.name.toLowerCase().includes(q) ?? false) ||
+        a.date.includes(q)
+      );
+    });
+  }, [detailStats, detailClassFilter, detailAttStatus, detailSearch, studentById]);
+
+  const detailFilteredStudents = useMemo(() => {
+    if (!detailStats) return [];
+    const q = detailSearch.trim().toLowerCase();
+    return detailStats.enrolledStudents.filter((s) => {
+      if (detailClassFilter !== 'All' && !(s.enrolledClassIds || []).includes(detailClassFilter)) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.id.toLowerCase().includes(q) ||
+        (s.parentPhone || '').toLowerCase().includes(q) ||
+        (s.phone || '').toLowerCase().includes(q)
+      );
+    });
+  }, [detailStats, detailClassFilter, detailSearch]);
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold" style={{ color: 'var(--theme-primary)' }}>{tr('Teachers & Lecturers')}</h1>
-          <p className="text-sm text-[#64748B] mt-0.5">{tr('Profiles, qualifications, subjects, and commission structures.')}</p>
+          <p className="text-sm text-[#64748B] mt-0.5">{tr('Click any teacher to view their classes, collected class fees, payments received, and attendance.')}</p>
         </div>
         <button
           type="button"
@@ -175,7 +303,13 @@ export const TeachersModule: React.FC = () => {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           {db.teachers.map((t) => {
-            const classesCount = db.classes.filter((c) => c.teacherId === t.id).length;
+            const stats = teacherStatsMap.get(t.id);
+            const classesCount = stats?.classes.length ?? 0;
+            const studentsCount = stats?.enrolledStudents.length ?? 0;
+            const totalFees = stats?.totalCollected ?? 0;
+            const monthFees = stats?.monthCollected ?? 0;
+            const hasAtt = (stats?.attendance.length ?? 0) > 0;
+            const attRate = stats?.attendanceRate ?? 0;
             const payoutRule =
               t.commissionType === 'percentage'
                 ? `${t.commissionValue}% ${tr('of collected fees')}`
@@ -186,28 +320,70 @@ export const TeachersModule: React.FC = () => {
                 : `${tr('Fixed')} Rs. ${t.commissionValue.toLocaleString()} / ${tr('mo')}`;
 
             return (
-              <article key={t.id} className="bg-white border border-slate-200 rounded-xl p-5 flex gap-4">
+              <article
+                key={t.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => openTeacherDetails(t)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    openTeacherDetails(t);
+                  }
+                }}
+                className="bg-white border border-slate-200 hover:border-[var(--theme-accent)] hover:shadow-md rounded-xl p-5 flex gap-4 cursor-pointer transition-all text-left focus:outline-none focus:ring-2 focus:ring-[var(--theme-accent)]/30"
+              >
                 <Avatar src={t.photoUrl} name={t.name} size="lg" />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <h2 className="text-sm font-bold" style={{ color: 'var(--theme-primary)' }}>{t.name}</h2>
-                      {t.qualifications && <p className="text-xs text-[#64748B]">{t.qualifications}</p>}
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-bold truncate" style={{ color: 'var(--theme-primary)' }}>{t.name}</h2>
+                      {t.qualifications && <p className="text-xs text-[#64748B] truncate">{t.qualifications}</p>}
                     </div>
                     <StatusLabel status={t.status} />
                   </div>
-                  <p className="text-xs text-[#475569] mt-2">
-                    {tr('Subjects')}: <strong>{t.subjects.map((s) => tr(s)).join(', ')}</strong> · {classesCount} {tr(classesCount !== 1 ? 'active classes' : 'active class')}
+                  <p className="text-xs text-[#475569] mt-1.5 truncate">
+                    {tr('Subjects')}: <strong>{t.subjects.map((s) => tr(s)).join(', ')}</strong> · {classesCount} {tr(classesCount !== 1 ? 'classes' : 'class')} · {studentsCount} {tr(studentsCount !== 1 ? 'students' : 'student')}
                   </p>
                   {(t.phone || t.email) && (
-                    <p className="text-xs text-[#64748B] mt-1 font-mono-num">{[t.phone, t.email].filter(Boolean).join(' · ')}</p>
+                    <p className="text-xs text-[#64748B] mt-0.5 font-mono-num truncate">{[t.phone, t.email].filter(Boolean).join(' · ')}</p>
                   )}
-                  <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div>
-                      <span className="font-semibold" style={{ color: 'var(--theme-primary)' }}>{tr('Payout')}: {payoutRule}</span>
-                      <span className="ml-2 text-[#15803D] font-mono-num">{t.attendanceRate}% {tr('attendance')}</span>
+
+                  {/* Collected Class Fees & Attendance Snapshot */}
+                  <div className="mt-3 grid grid-cols-3 gap-2 rounded-lg bg-slate-50 border border-slate-200/80 p-2.5">
+                    <div className="min-w-0">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#64748B] truncate">{tr('Fees Collected')}</p>
+                      <p className="text-xs sm:text-sm font-black font-mono-num text-[#15803D] truncate">{formatLkr(totalFees)}</p>
                     </div>
-                    <div className="inline-flex items-center gap-1.5">
+                    <div className="min-w-0 border-l border-slate-200 pl-2">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#64748B] truncate">{tr('This Month')}</p>
+                      <p className="text-xs sm:text-sm font-black font-mono-num text-[#10233F] truncate">{formatLkr(monthFees)}</p>
+                    </div>
+                    <div className="min-w-0 border-l border-slate-200 pl-2">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#64748B] truncate">{tr('Attendance')}</p>
+                      <p className="text-xs sm:text-sm font-black font-mono-num text-[#15803D] truncate">
+                        {hasAtt ? `${attRate}%` : '—'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <span className="font-semibold" style={{ color: 'var(--theme-primary)' }}>{tr('Payout')}: {payoutRule}</span>
+                      {(stats?.estimatedPayout ?? 0) > 0 && (
+                        <span className="ml-2 text-[#64748B] font-mono-num">
+                          ({tr('Est.')} {formatLkr(stats!.estimatedPayout)})
+                        </span>
+                      )}
+                    </div>
+                    <div className="inline-flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        onClick={() => openTeacherDetails(t)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[var(--theme-accent-ink)] bg-[var(--theme-accent-soft)] border border-[var(--theme-accent)]/30 rounded-md hover:opacity-90"
+                      >
+                        <Eye className="w-3 h-3" /> {tr('View Details')}
+                      </button>
                       <button
                         type="button"
                         onClick={() => openEditModal(t)}
@@ -230,6 +406,335 @@ export const TeachersModule: React.FC = () => {
           })}
         </div>
       )}
+
+      {/* Teacher Details Modal: All Classes, Payments Received, Attendance & Students */}
+      <Modal
+        open={Boolean(detailTeacher && detailStats)}
+        onClose={() => setDetailTeacherId(null)}
+        title={detailTeacher ? detailTeacher.name : ''}
+        subtitle={
+          detailTeacher
+            ? `${detailTeacher.subjects.join(', ')}${detailTeacher.qualifications ? ` · ${detailTeacher.qualifications}` : ''}${detailTeacher.phone ? ` · ${detailTeacher.phone}` : ''}`
+            : undefined
+        }
+        maxWidth="2xl"
+      >
+        {detailTeacher && detailStats && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-[10px] font-semibold uppercase text-[#64748B]">{tr('Classes')}</p>
+                <p className="text-lg font-black font-mono-num text-[#10233F] mt-0.5">{detailStats.classes.length}</p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-[10px] font-semibold uppercase text-[#64748B]">{tr('Students')}</p>
+                <p className="text-lg font-black font-mono-num text-[#10233F] mt-0.5">{detailStats.enrolledStudents.length}</p>
+              </div>
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
+                <p className="text-[10px] font-semibold uppercase text-emerald-800">{tr('Total Collected')}</p>
+                <p className="text-sm sm:text-base font-black font-mono-num text-[#15803D] mt-0.5">{formatLkr(detailStats.totalCollected)}</p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-[10px] font-semibold uppercase text-[#64748B]">{tr('This Month')} ({currentMonth})</p>
+                <p className="text-sm sm:text-base font-black font-mono-num text-[#10233F] mt-0.5">{formatLkr(detailStats.monthCollected)}</p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-[10px] font-semibold uppercase text-[#64748B]">{tr('Attendance')}</p>
+                <p className="text-lg font-black font-mono-num text-[#15803D] mt-0.5">
+                  {detailStats.attendance.length > 0 ? `${detailStats.attendanceRate}%` : '—'}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-[10px] font-semibold uppercase text-[#64748B]">{tr('Est. Payout')}</p>
+                <p className="text-sm sm:text-base font-black font-mono-num text-[var(--theme-primary)] mt-0.5">{formatLkr(detailStats.estimatedPayout)}</p>
+              </div>
+            </div>
+
+            {/* Tabs */}
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-2">
+              {[
+                { id: 'classes' as const, label: `${tr('Classes')} (${detailStats.classes.length})`, icon: BookOpen },
+                { id: 'payments' as const, label: `${tr('Payments Received')} (${detailStats.payments.length})`, icon: Wallet },
+                { id: 'attendance' as const, label: `${tr('Attendance')} (${detailStats.attendance.length})`, icon: ClipboardCheck },
+                { id: 'students' as const, label: `${tr('Students')} (${detailStats.enrolledStudents.length})`, icon: GraduationCap },
+              ].map((tab) => {
+                const Icon = tab.icon;
+                const active = detailTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setDetailTab(tab.id)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                      active
+                        ? 'bg-[var(--theme-primary)] text-white'
+                        : 'bg-slate-100 text-[#475569] hover:bg-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {detailTab !== 'classes' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    value={detailSearch}
+                    onChange={(e) => setDetailSearch(e.target.value)}
+                    placeholder={tr('Search student, ID, receipt, or date...')}
+                    className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <select
+                  value={detailClassFilter}
+                  onChange={(e) => setDetailClassFilter(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="All">{tr('All Classes')}</option>
+                  {detailStats.classes.map((c) => (
+                    <option key={c.id} value={c.id}>{c.title}</option>
+                  ))}
+                </select>
+                {detailTab === 'payments' && (
+                  <select
+                    value={detailMonthFilter}
+                    onChange={(e) => setDetailMonthFilter(e.target.value)}
+                    className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-mono-num"
+                  >
+                    <option value="All">{tr('All Months')}</option>
+                    {detailAvailableMonths.map((m) => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
+                  </select>
+                )}
+                {detailTab === 'attendance' && (
+                  <select
+                    value={detailAttStatus}
+                    onChange={(e) => setDetailAttStatus(e.target.value)}
+                    className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="All">{tr('All Statuses')}</option>
+                    <option value="present">{tr('Present')}</option>
+                    <option value="late">{tr('Late')}</option>
+                    <option value="absent">{tr('Absent')}</option>
+                  </select>
+                )}
+              </div>
+            )}
+
+            {/* Tab: Classes */}
+            {detailTab === 'classes' && (
+              detailStats.byClass.length === 0 ? (
+                <p className="text-xs text-[#64748B] py-8 text-center">{tr('No classes assigned to this teacher yet.')}</p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {detailStats.byClass.map((row) => (
+                    <div key={row.cls.id} className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-[#10233F] truncate">{row.cls.title}</p>
+                          <p className="text-xs text-[#64748B]">
+                            {tr(row.cls.subject)} · {tr(row.cls.grade)} · {tr(row.cls.dayOfWeek)} {row.cls.startTime}–{row.cls.endTime}
+                          </p>
+                        </div>
+                        <span className="text-xs font-mono-num font-bold text-[#10233F] bg-slate-100 px-2 py-0.5 rounded shrink-0">
+                          {formatLkr(row.cls.monthlyFee)}/mo
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-xs">
+                        <div>
+                          <p className="text-[10px] text-[#64748B]">{tr('Total Fees')}</p>
+                          <p className="font-mono-num font-bold text-[#15803D]">{formatLkr(row.totalCollected)}</p>
+                          <p className="text-[10px] text-[#64748B] font-mono-num">{row.paymentCount} {tr('receipts')}</p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] text-[#64748B]">{tr('This Month')}</p>
+                          <p className="font-mono-num font-bold text-[#10233F]">{formatLkr(row.monthCollected)}</p>
+                          <p className="text-[10px] text-[#64748B] font-mono-num">{row.enrolledCount} {tr('students')}</p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] text-[#64748B]">{tr('Attendance')}</p>
+                          <p className="font-mono-num font-bold text-[#15803D]">
+                            {row.attendanceTotal > 0 ? `${row.attendanceRate}%` : '—'}
+                          </p>
+                          <p className="text-[10px] text-[#64748B] font-mono-num">
+                            {row.presentCount + row.lateCount}/{row.attendanceTotal} {tr('present')}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDetailClassFilter(row.cls.id);
+                            setDetailTab('payments');
+                          }}
+                          className="text-[11px] font-bold text-[#15803D] hover:underline"
+                        >
+                          {tr('View Payments')} →
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDetailClassFilter(row.cls.id);
+                            setDetailTab('attendance');
+                          }}
+                          className="text-[11px] font-bold text-[#10233F] hover:underline"
+                        >
+                          {tr('View Attendance')} →
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+
+            {/* Tab: Payments Received */}
+            {detailTab === 'payments' && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs">
+                  <span className="font-semibold text-emerald-900">
+                    {tr('Showing')} {detailFilteredPayments.length} {tr(detailFilteredPayments.length === 1 ? 'payment' : 'payments')}
+                  </span>
+                  <span className="font-mono-num font-black text-emerald-800">
+                    {tr('Total')}: {formatLkr(detailFilteredPaymentsTotal)}
+                  </span>
+                </div>
+                {detailFilteredPayments.length === 0 ? (
+                  <p className="text-xs text-[#64748B] py-8 text-center">{tr('No payments received for the selected filter.')}</p>
+                ) : (
+                  <div className="overflow-x-auto max-h-[360px] overflow-y-auto border border-slate-200 rounded-xl">
+                    <table className="w-full text-left text-xs min-w-[620px]">
+                      <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-[#64748B]">
+                        <tr>
+                          <th className="py-2 px-3">{tr('Receipt')}</th>
+                          <th className="py-2 px-3">{tr('Date / Month')}</th>
+                          <th className="py-2 px-3">{tr('Student')}</th>
+                          <th className="py-2 px-3">{tr('Class')}</th>
+                          <th className="py-2 px-3">{tr('Method')}</th>
+                          <th className="py-2 px-3 text-right">{tr('Amount')}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {detailFilteredPayments.map((p) => {
+                          const st = studentById.get(p.studentId);
+                          return (
+                            <tr key={p.id} className="hover:bg-slate-50">
+                              <td className="py-2 px-3 font-mono-num font-bold text-[#10233F]">{p.receiptNo}</td>
+                              <td className="py-2 px-3 font-mono-num text-[#475569]">{p.date} · {p.month}</td>
+                              <td className="py-2 px-3 font-semibold text-[#10233F]">
+                                {st?.name || p.studentId}
+                                <span className="block text-[10px] font-mono-num font-normal text-[#64748B]">{p.studentId}</span>
+                              </td>
+                              <td className="py-2 px-3 text-[#475569]">{detailClassTitle(p.resolvedClassId)}</td>
+                              <td className="py-2 px-3 text-[#64748B]">{tr(p.method)}</td>
+                              <td className="py-2 px-3 text-right font-mono-num font-bold text-[#15803D]">{formatLkr(p.amount)}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Tab: Attendance */}
+            {detailTab === 'attendance' && (
+              detailFilteredAttendance.length === 0 ? (
+                <p className="text-xs text-[#64748B] py-8 text-center">{tr('No attendance records found for the selected filter.')}</p>
+              ) : (
+                <div className="overflow-x-auto max-h-[360px] overflow-y-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left text-xs min-w-[600px]">
+                    <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-[#64748B]">
+                      <tr>
+                        <th className="py-2 px-3">{tr('Date / Time')}</th>
+                        <th className="py-2 px-3">{tr('Student')}</th>
+                        <th className="py-2 px-3">{tr('Class')}</th>
+                        <th className="py-2 px-3">{tr('Method')}</th>
+                        <th className="py-2 px-3 text-right">{tr('Status')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {detailFilteredAttendance.slice(0, 200).map((a) => {
+                        const st = studentById.get(a.studentId);
+                        return (
+                          <tr key={a.id} className="hover:bg-slate-50">
+                            <td className="py-2 px-3 font-mono-num text-[#475569]">{a.date} {a.time}</td>
+                            <td className="py-2 px-3 font-semibold text-[#10233F]">
+                              {st?.name || a.studentId}
+                              <span className="block text-[10px] font-mono-num font-normal text-[#64748B]">{a.studentId}</span>
+                            </td>
+                            <td className="py-2 px-3 text-[#475569]">{detailClassTitle(a.classId)}</td>
+                            <td className="py-2 px-3 text-[#64748B]">{tr(a.method)}</td>
+                            <td className="py-2 px-3 text-right"><StatusLabel status={a.status} /></td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            )}
+
+            {/* Tab: Students */}
+            {detailTab === 'students' && (
+              detailFilteredStudents.length === 0 ? (
+                <p className="text-xs text-[#64748B] py-8 text-center">{tr('No students enrolled in the selected filter.')}</p>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-[360px] overflow-y-auto border border-slate-200 rounded-xl">
+                  {detailFilteredStudents.map((st) => {
+                    const stClasses = detailStats.classes.filter(
+                      (c) =>
+                        (st.enrolledClassIds || []).includes(c.id) &&
+                        (detailClassFilter === 'All' || c.id === detailClassFilter),
+                    );
+                    const isFree = Boolean(st.freeCard || (st.scholarshipDiscountPercent || 0) >= 100);
+                    return (
+                      <div key={st.id} className="p-3 flex flex-wrap items-center justify-between gap-2 hover:bg-slate-50">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Avatar src={st.photoUrl} name={st.name} size="sm" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[#10233F] truncate">{st.name}</p>
+                            <p className="text-[11px] font-mono-num text-[#64748B] truncate">
+                              {st.id} · {st.parentPhone || st.phone || st.grade}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {stClasses.map((cls) => {
+                            const paid = detailStats.payments.some(
+                              (p) => p.studentId === st.id && p.resolvedClassId === cls.id && p.month === currentMonth,
+                            );
+                            const pass = findActiveGatePass(st, cls.id, todaySl);
+                            const badgeCls = paid || pass
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : isFree
+                              ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                              : 'bg-red-50 text-red-700 border-red-200';
+                            const label = paid ? tr('Paid') : pass ? tr('Pass') : isFree ? tr('Free') : tr('Not Paid');
+                            return (
+                              <span key={cls.id} className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${badgeCls}`}>
+                                {cls.title}: {label}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            )}
+          </div>
+        )}
+      </Modal>
 
       <Modal
         open={modalOpen}
@@ -352,6 +857,13 @@ export const StaffModule: React.FC = () => {
   const [newPin, setNewPin] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<StaffAccount | null>(null);
   const [devicesTargetId, setDevicesTargetId] = useState<string | null>(null);
+  const [editAssignTarget, setEditAssignTarget] = useState<CloudStaffAccount | null>(null);
+  const [editAssignDraft, setEditAssignDraft] = useState<{
+    displayName: string;
+    teacherId: string;
+    assignedClassIds: string[];
+  }>({ displayName: '', teacherId: '', assignedClassIds: [] });
+  const [savingAssign, setSavingAssign] = useState(false);
   const [creatingAccount, setCreatingAccount] = useState(false);
   const creatingAccountRef = useRef(false);
   const [resettingPin, setResettingPin] = useState(false);
@@ -1160,6 +1672,23 @@ export const StaffModule: React.FC = () => {
                           : tr('No classes assigned yet')}
                       </p>
                       <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-200/80">
+                        {acc.role === 'teacher' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditAssignTarget(acc);
+                              setEditAssignDraft({
+                                displayName: acc.displayName,
+                                teacherId: acc.teacherId || '',
+                                assignedClassIds: Array.isArray(acc.assignedClassIds) ? acc.assignedClassIds : [],
+                              });
+                            }}
+                            className="px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 inline-flex items-center gap-1"
+                            title={tr('Edit teacher link & assigned classes')}
+                          >
+                            <BookOpen className="w-3.5 h-3.5" /> {tr('Classes')}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setDevicesTargetId(acc.id)}
@@ -1281,6 +1810,23 @@ export const StaffModule: React.FC = () => {
                                   className="px-2 py-1 rounded-lg bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold inline-flex items-center gap-1"
                                 >
                                   <Unlock className="w-3.5 h-3.5" /> {tr('Unlock')}
+                                </button>
+                              )}
+                              {acc.role === 'teacher' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditAssignTarget(acc);
+                                    setEditAssignDraft({
+                                      displayName: acc.displayName,
+                                      teacherId: acc.teacherId || '',
+                                      assignedClassIds: Array.isArray(acc.assignedClassIds) ? acc.assignedClassIds : [],
+                                    });
+                                  }}
+                                  title={tr('Edit teacher profile link & assigned classes')}
+                                  className="p-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                                >
+                                  <BookOpen className="w-3.5 h-3.5" />
                                 </button>
                               )}
                               <button
@@ -1617,7 +2163,21 @@ export const StaffModule: React.FC = () => {
                   <span className="text-xs font-bold text-[#10233F]">{tr('Link Teacher Profile (Optional)')}</span>
                   <select
                     value={form.teacherId}
-                    onChange={(e) => setForm({ ...form, teacherId: e.target.value })}
+                    onChange={(e) => {
+                      const nextTid = e.target.value;
+                      const matchedTeacher = db.teachers.find((t) => t.id === nextTid);
+                      const teacherClasses = nextTid
+                        ? db.classes.filter((c) => c.teacherId === nextTid).map((c) => c.id)
+                        : [];
+                      setForm((prev) => ({
+                        ...prev,
+                        teacherId: nextTid,
+                        displayName: prev.displayName.trim() ? prev.displayName : matchedTeacher?.name || '',
+                        assignedClassIds: nextTid
+                          ? Array.from(new Set([...teacherClasses, ...prev.assignedClassIds]))
+                          : prev.assignedClassIds,
+                      }));
+                    }}
                     className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   >
                     <option value="">{tr('None')}</option>
@@ -1670,6 +2230,111 @@ export const StaffModule: React.FC = () => {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Edit Teacher Profile Link & Assigned Classes Modal */}
+      <Modal
+        open={Boolean(editAssignTarget)}
+        onClose={() => setEditAssignTarget(null)}
+        title={`Edit Teacher Access — ${editAssignTarget?.displayName || ''}`}
+        subtitle={editAssignTarget ? `${tr('Username')}: ${editAssignTarget.username}` : undefined}
+      >
+        {editAssignTarget && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingAssign(true);
+              const ok = await patchStaffAccount(
+                editAssignTarget.id,
+                {
+                  displayName: editAssignDraft.displayName.trim() || editAssignTarget.displayName,
+                  teacherId: editAssignDraft.teacherId || null,
+                  assignedClassIds: editAssignDraft.assignedClassIds,
+                },
+                'Teacher profile and assigned classes updated.',
+              );
+              setSavingAssign(false);
+              if (ok) setEditAssignTarget(null);
+            }}
+            className="space-y-4"
+          >
+            <label className="block">
+              <span className="text-xs font-bold text-[#10233F]">{tr('Display Name')}</span>
+              <input
+                value={editAssignDraft.displayName}
+                onChange={(e) => setEditAssignDraft((p) => ({ ...p, displayName: e.target.value }))}
+                className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs font-bold text-[#10233F]">{tr('Linked Teacher Profile')}</span>
+              <select
+                value={editAssignDraft.teacherId}
+                onChange={(e) => {
+                  const nextTid = e.target.value;
+                  const teacherClasses = nextTid
+                    ? db.classes.filter((c) => c.teacherId === nextTid).map((c) => c.id)
+                    : [];
+                  setEditAssignDraft((p) => ({
+                    ...p,
+                    teacherId: nextTid,
+                    assignedClassIds: nextTid
+                      ? Array.from(new Set([...teacherClasses, ...p.assignedClassIds]))
+                      : p.assignedClassIds,
+                  }));
+                }}
+                className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="">{tr('None')}</option>
+                {db.teachers.map((t) => (
+                  <option key={t.id} value={t.id}>{t.name}</option>
+                ))}
+              </select>
+            </label>
+            <div>
+              <p className="text-xs font-bold text-[#10233F] mb-1.5">{tr('Assigned Classes (Visible in Teacher Portal)')}</p>
+              {db.classes.length === 0 ? (
+                <p className="text-xs text-[#64748B]">{tr('No classes created yet.')}</p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto border border-slate-200 rounded-lg p-2.5">
+                  {db.classes.map((cls) => (
+                    <label key={cls.id} className="flex items-center gap-2 text-xs text-[#172033] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editAssignDraft.assignedClassIds.includes(cls.id)}
+                        onChange={() =>
+                          setEditAssignDraft((p) => ({
+                            ...p,
+                            assignedClassIds: p.assignedClassIds.includes(cls.id)
+                              ? p.assignedClassIds.filter((id) => id !== cls.id)
+                              : [...p.assignedClassIds, cls.id],
+                          }))
+                        }
+                      />
+                      <span className="truncate">{cls.title}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setEditAssignTarget(null)}
+                className="px-4 py-2 text-xs font-semibold border border-slate-300 rounded-lg"
+              >
+                {tr('Cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={savingAssign}
+                className="theme-accent-btn px-5 py-2 text-xs font-bold rounded-lg disabled:opacity-60"
+              >
+                {savingAssign ? tr('Saving...') : tr('Save Changes')}
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
 
       {/* Trusted Devices & Shift Window Modal */}

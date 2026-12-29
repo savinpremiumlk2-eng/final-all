@@ -89,6 +89,7 @@ const THEME_STORAGE_KEY = 'myclass_theme_v1';
 const SOUND_MUTED_STORAGE_KEY = 'myclass_sound_muted_v1';
 const AUTO_PRINT_STORAGE_KEY = 'myclass_auto_print_v1';
 const MARK_ATT_ON_PAY_STORAGE_KEY = 'myclass_mark_att_on_pay_v1';
+const ALLOW_UNPAID_STAFF_PREFIX = 'myclass_ignore_not_paid_staff_v1_';
 const KEEP_SIGNED_IN_KEY = 'myclass_keep_signed_in_v1';
 const LAST_AREA_KEY = 'myclass_last_area_v1';
 const LAST_DASHBOARD_SECTION_KEY = 'myclass_last_dashboard_section_v1';
@@ -349,6 +350,8 @@ interface AppContextValue {
   setAutoPrintReceipts: (enabled: boolean) => void;
   markAttendanceOnPayment: boolean;
   setMarkAttendanceOnPayment: (enabled: boolean) => void;
+  ignoreNotPaid: boolean;
+  setIgnoreNotPaid: (enabled: boolean) => void;
   tr: (text: string) => string;
   activeRole: UserRole;
   loginAsRole: (role: UserRole) => void;
@@ -683,6 +686,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   markAttendanceOnPaymentRef.current = markAttendanceOnPayment;
   const userMarkAttOnPayTouchedRef = useRef<boolean>(false);
 
+  const [staffIgnoreNotPaidOverride, setStaffIgnoreNotPaidOverride] = useState<boolean | null>(null);
+
   const [activeRole, setActiveRole] = useState<UserRole>('owner');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [keepSignedIn, setKeepSignedInState] = useState<boolean>(readKeepSignedIn);
@@ -723,10 +728,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const staffLoginInProgressRef = useRef<boolean>(false);
   const explicitSignInInProgressRef = useRef<boolean>(false);
   const [staffAccount, setStaffAccount] = useState<StaffAccount | null>(null);
+  const staffAccountRef = useRef<StaffAccount | null>(null);
+  staffAccountRef.current = staffAccount;
   const [staffInstitution, setStaffInstitution] = useState<StaffInstitutionInfo | null>(null);
   const [staffWorkspace, setStaffWorkspace] = useState<StaffWorkspace | null>(null);
   const staffWorkspaceRef = useRef<StaffWorkspace | null>(null);
   staffWorkspaceRef.current = staffWorkspace;
+
+  useEffect(() => {
+    if (!staffAccount?.id) {
+      setStaffIgnoreNotPaidOverride(null);
+      return;
+    }
+    try {
+      const saved = localStorage.getItem(`${ALLOW_UNPAID_STAFF_PREFIX}${staffAccount.id}`);
+      if (saved === '1') setStaffIgnoreNotPaidOverride(true);
+      else if (saved === '0') setStaffIgnoreNotPaidOverride(false);
+      else setStaffIgnoreNotPaidOverride(null);
+    } catch {
+      setStaffIgnoreNotPaidOverride(null);
+    }
+  }, [staffAccount?.id]);
   const [holdState, setHoldState] = useState<HoldState | null>(null);
   const [ownerBilling, setOwnerBilling] = useState<OwnerBillingOverview | null>(null);
   const [serverBillingEval, setServerBillingEval] = useState<BillingEvaluation | null>(null);
@@ -921,6 +943,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }));
     }
   }, []);
+
+  const ignoreNotPaid = staffSessionToken
+    ? staffIgnoreNotPaidOverride !== null
+      ? staffIgnoreNotPaidOverride
+      : Boolean(staffWorkspace?.settings?.allowUnpaidAttendance)
+    : Boolean(db.settings.allowUnpaidAttendance);
+
+  const setIgnoreNotPaid = useCallback(
+    (enabled: boolean) => {
+      if (staffSessionTokenRef.current) {
+        setStaffIgnoreNotPaidOverride(enabled);
+        const accId = staffAccountRef.current?.id || 'default';
+        try {
+          localStorage.setItem(`${ALLOW_UNPAID_STAFF_PREFIX}${accId}`, enabled ? '1' : '0');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (areaRef.current !== 'platform-owner') {
+        setDb((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            allowUnpaidAttendance: enabled,
+          },
+        }));
+      }
+    },
+    [],
+  );
 
   const tr = useCallback(
     (text: string) => translateText(text, language),
@@ -2169,11 +2222,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const cleanUser = params.username.trim().toLowerCase();
         if (!cleanUser || cleanUser.includes('@')) {
-          return { ok: false, error: 'Invalid username or PIN / password.' };
+          return { ok: false, error: 'Enter your staff username (not an email address) and password.' };
         }
         const indexEntry = await lookupStaffIndexCloud(cleanUser, params.institutionCode);
         if (!indexEntry) {
-          return { ok: false, error: 'Invalid username or PIN / password.' };
+          return {
+            ok: false,
+            error: 'Staff username not found. Check spelling or ask your Institution Owner to verify Staff & Logins.',
+          };
         }
         if (indexEntry.status !== 'active') {
           return { ok: false, disabled: true, error: 'This staff account has been disabled by the owner.' };
@@ -2199,9 +2255,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
         if (!loginSnap.exists()) {
           await signOut(auth).catch(() => {});
-          return { ok: false, error: 'Staff login record not found.' };
+          return {
+            ok: false,
+            error: 'Staff login record was removed or rotated. Ask your Institution Owner to reset your PIN.',
+          };
         }
         const acc = loginSnap.data() as CloudStaffAccount;
+        if (acc.authUid && acc.authUid !== cred.user.uid) {
+          await signOut(auth).catch(() => {});
+          return {
+            ok: false,
+            error: 'This login credential is outdated. Ask your Institution Owner to reset your PIN or repair staff logins.',
+          };
+        }
         if (acc.status !== 'active') {
           await signOut(auth).catch(() => {});
           return { ok: false, disabled: true, error: 'This staff account has been disabled by the owner.' };
@@ -2357,12 +2423,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (code === 'auth/network-request-failed') {
           return { ok: false, error: 'Network error while signing in. Check your internet connection and try again.' };
         }
+        if (code === 'auth/user-disabled') {
+          return { ok: false, disabled: true, error: 'This staff account has been disabled.' };
+        }
+        if (
+          code === 'auth/invalid-credential' ||
+          code === 'auth/wrong-password' ||
+          code === 'auth/user-not-found'
+        ) {
+          return { ok: false, error: 'Invalid username or PIN / password.' };
+        }
+        if (signedInStaff) {
+          return {
+            ok: false,
+            error:
+              err instanceof Error && err.message
+                ? `Could not load staff workspace: ${err.message}`
+                : 'Could not load staff workspace. Ask your Institution Owner to check Staff & Logins.',
+          };
+        }
         return { ok: false, error: 'Invalid username or PIN / password.' };
       } finally {
         staffLoginInProgressRef.current = false;
       }
     },
-    [applyAccountPreferences, pushToast, setArea],
+    [applyAccountPreferences, pushToast, setArea, setTeacherSection],
   );
 
   const refreshStaffSession = useCallback(async () => {
@@ -2386,6 +2471,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setStaffAccount(null);
     setStaffInstitution(null);
     setStaffWorkspace(null);
+    setStaffIgnoreNotPaidOverride(null);
     setActiveRole('owner');
     setHoldState(null);
     setArea('auth');
@@ -2574,6 +2660,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setAutoPrintReceipts,
         markAttendanceOnPayment,
         setMarkAttendanceOnPayment,
+        ignoreNotPaid,
+        setIgnoreNotPaid,
         tr,
         activeRole,
         loginAsRole,

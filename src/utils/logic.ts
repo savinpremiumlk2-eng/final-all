@@ -3,6 +3,7 @@ import type {
   ClassItem,
   Invoice,
   McqQuestion,
+  Payment,
   Student,
   StudentGatePass,
   StudentIdStyleConfig,
@@ -886,4 +887,178 @@ export function sanitizeStudentPhotoUrl(raw?: string | null): { url: string; err
     return { url: '', error: 'Please enter a valid direct image URL (starting with https://).' };
   }
 }
+
+export interface TeacherClassBreakdown {
+  cls: ClassItem;
+  enrolledCount: number;
+  totalCollected: number;
+  monthCollected: number;
+  paymentCount: number;
+  attendanceTotal: number;
+  presentCount: number;
+  lateCount: number;
+  absentCount: number;
+  attendanceRate: number;
+}
+
+export interface TeacherAnalyticsSummary {
+  classes: ClassItem[];
+  classIds: Set<string>;
+  enrolledStudents: Student[];
+  payments: Array<Payment & { resolvedClassId: string }>;
+  totalCollected: number;
+  monthCollected: number;
+  attendance: AttendanceRecord[];
+  presentCount: number;
+  lateCount: number;
+  absentCount: number;
+  attendanceRate: number;
+  byClass: TeacherClassBreakdown[];
+  estimatedPayout: number;
+  sessionsConducted: number;
+}
+
+/** Resolves the owning class ID for a payment (direct classId or via linked invoice). */
+export function resolvePaymentClassId(
+  payment: Pick<Payment, 'classId' | 'invoiceId'>,
+  invoiceClassMap: Map<string, string>,
+): string {
+  if (payment.classId && payment.classId.trim()) return payment.classId.trim();
+  if (payment.invoiceId && invoiceClassMap.has(payment.invoiceId)) {
+    return invoiceClassMap.get(payment.invoiceId) || '';
+  }
+  return '';
+}
+
+/** Computes classes, students, collected fees (by class teacher), attendance stats, and payout. */
+export function computeTeacherAnalytics(params: {
+  teacherClasses: ClassItem[];
+  teacher?: Pick<Teacher, 'commissionType' | 'commissionValue'> | null;
+  students: Student[];
+  payments: Payment[];
+  invoices: Pick<Invoice, 'id' | 'classId'>[];
+  attendance: AttendanceRecord[];
+  month?: string;
+}): TeacherAnalyticsSummary {
+  const activeMonth = params.month || getSriLankaMonth();
+  const classIds = new Set(params.teacherClasses.map((c) => c.id));
+  const invoiceClassMap = new Map<string, string>();
+  for (const inv of params.invoices) {
+    if (inv.id && inv.classId) invoiceClassMap.set(inv.id, inv.classId);
+  }
+
+  const enrolledByClass = new Map<string, number>();
+  const enrolledStudents: Student[] = [];
+  for (const st of params.students) {
+    const matchedClasses = (st.enrolledClassIds || []).filter((cid) => classIds.has(cid));
+    if (matchedClasses.length > 0) {
+      enrolledStudents.push(st);
+      for (const cid of matchedClasses) {
+        enrolledByClass.set(cid, (enrolledByClass.get(cid) || 0) + 1);
+      }
+    }
+  }
+
+  const totalByClass = new Map<string, number>();
+  const monthByClass = new Map<string, number>();
+  const payCountByClass = new Map<string, number>();
+  const scopedPayments: Array<Payment & { resolvedClassId: string }> = [];
+  let totalCollected = 0;
+  let monthCollected = 0;
+
+  for (const p of params.payments) {
+    if (p.status !== 'completed') continue;
+    const resolvedClassId = resolvePaymentClassId(p, invoiceClassMap);
+    if (!resolvedClassId || !classIds.has(resolvedClassId)) continue;
+    const amt = Number(p.amount) || 0;
+    totalCollected += amt;
+    totalByClass.set(resolvedClassId, (totalByClass.get(resolvedClassId) || 0) + amt);
+    payCountByClass.set(resolvedClassId, (payCountByClass.get(resolvedClassId) || 0) + 1);
+    if (p.month === activeMonth) {
+      monthCollected += amt;
+      monthByClass.set(resolvedClassId, (monthByClass.get(resolvedClassId) || 0) + amt);
+    }
+    scopedPayments.push({ ...p, resolvedClassId });
+  }
+  scopedPayments.sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+
+  const attStatsByClass = new Map<string, { total: number; present: number; late: number; absent: number; dates: Set<string> }>();
+  const scopedAttendance: AttendanceRecord[] = [];
+  const allMonthDates = new Set<string>();
+  let presentCount = 0;
+  let lateCount = 0;
+  let absentCount = 0;
+
+  for (const a of params.attendance) {
+    if (!classIds.has(a.classId)) continue;
+    scopedAttendance.push(a);
+    let bucket = attStatsByClass.get(a.classId);
+    if (!bucket) {
+      bucket = { total: 0, present: 0, late: 0, absent: 0, dates: new Set<string>() };
+      attStatsByClass.set(a.classId, bucket);
+    }
+    bucket.total += 1;
+    if (a.status === 'present') {
+      presentCount += 1;
+      bucket.present += 1;
+    } else if (a.status === 'late') {
+      lateCount += 1;
+      bucket.late += 1;
+    } else if (a.status === 'absent') {
+      absentCount += 1;
+      bucket.absent += 1;
+    }
+    if (a.date && a.date.startsWith(activeMonth)) {
+      allMonthDates.add(`${a.classId}::${a.date}`);
+      bucket.dates.add(a.date);
+    }
+  }
+  scopedAttendance.sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+
+  const attendanceTotal = scopedAttendance.length;
+  const attendanceRate = attendanceTotal > 0 ? Math.round(((presentCount + lateCount) / attendanceTotal) * 100) : 0;
+
+  const byClass: TeacherClassBreakdown[] = params.teacherClasses.map((cls) => {
+    const att = attStatsByClass.get(cls.id) || { total: 0, present: 0, late: 0, absent: 0 };
+    return {
+      cls,
+      enrolledCount: enrolledByClass.get(cls.id) || 0,
+      totalCollected: totalByClass.get(cls.id) || 0,
+      monthCollected: monthByClass.get(cls.id) || 0,
+      paymentCount: payCountByClass.get(cls.id) || 0,
+      attendanceTotal: att.total,
+      presentCount: att.present,
+      lateCount: att.late,
+      absentCount: att.absent,
+      attendanceRate: att.total > 0 ? Math.round(((att.present + att.late) / att.total) * 100) : 0,
+    };
+  });
+
+  const sessionsConducted = allMonthDates.size;
+  const estimatedPayout = params.teacher
+    ? calculateLecturerPayout(params.teacher, {
+        collectedRevenue: monthCollected,
+        studentCount: enrolledStudents.length,
+        sessionsConducted,
+      })
+    : 0;
+
+  return {
+    classes: params.teacherClasses,
+    classIds,
+    enrolledStudents,
+    payments: scopedPayments,
+    totalCollected,
+    monthCollected,
+    attendance: scopedAttendance,
+    presentCount,
+    lateCount,
+    absentCount,
+    attendanceRate,
+    byClass,
+    estimatedPayout,
+    sessionsConducted,
+  };
+}
+
 

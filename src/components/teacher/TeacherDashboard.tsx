@@ -13,7 +13,14 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useApp } from '../../data/dataService';
-import { downloadCsv, findActiveGatePass, formatLkr, getSriLankaDate } from '../../utils/logic';
+import {
+  computeTeacherAnalytics,
+  downloadCsv,
+  findActiveGatePass,
+  formatLkr,
+  getSriLankaDate,
+  getSriLankaMonth,
+} from '../../utils/logic';
 import type { TeacherSection } from '../../types';
 import { BottomNavBar } from '../ui/BottomNavBar';
 import { Avatar, BrandLogo, EmptyState, StatusLabel, SvgLineChart } from '../ui/SharedUI';
@@ -58,46 +65,105 @@ export const TeacherDashboard: React.FC = () => {
 
   const isRealStaffLogin = Boolean(staffSessionToken && staffAccount && staffWorkspace);
 
-  // Scoped dataset: strictly assignedClassIds when logged in as a real staff teacher
-  const sourceClasses = isRealStaffLogin ? staffWorkspace!.classes : db.classes;
-  const sourceStudents = isRealStaffLogin ? staffWorkspace!.students : db.students;
-  const sourceAttendance = isRealStaffLogin ? staffWorkspace!.attendance : db.attendance;
-  const sourcePayments = isRealStaffLogin ? staffWorkspace!.payments : db.payments;
-  const teacherProfile = isRealStaffLogin ? staffWorkspace!.teachers[0] : db.teachers[0];
+  // Scoped dataset: strictly assigned classes + linked teacher's classes when logged in as staff teacher
+  const sourceClasses = useMemo(
+    () => (isRealStaffLogin ? staffWorkspace!.classes : db.classes),
+    [isRealStaffLogin, staffWorkspace, db.classes],
+  );
+  const sourceTeachers = useMemo(
+    () => (isRealStaffLogin ? staffWorkspace!.teachers : db.teachers),
+    [isRealStaffLogin, staffWorkspace, db.teachers],
+  );
+  const sourceStudents = useMemo(
+    () => (isRealStaffLogin ? staffWorkspace!.students : db.students),
+    [isRealStaffLogin, staffWorkspace, db.students],
+  );
+  const sourceAttendance = useMemo(
+    () => (isRealStaffLogin ? staffWorkspace!.attendance : db.attendance),
+    [isRealStaffLogin, staffWorkspace, db.attendance],
+  );
+  const sourcePayments = useMemo(
+    () => (isRealStaffLogin ? staffWorkspace!.payments : db.payments),
+    [isRealStaffLogin, staffWorkspace, db.payments],
+  );
+  const sourceInvoices = useMemo(
+    () => (isRealStaffLogin ? staffWorkspace!.invoices || [] : db.invoices),
+    [isRealStaffLogin, staffWorkspace, db.invoices],
+  );
+
+  const teacherProfile = useMemo(() => {
+    if (!isRealStaffLogin) return sourceTeachers[0] || null;
+    if (staffAccount?.teacherId) {
+      const byId = sourceTeachers.find((t) => t.id === staffAccount.teacherId);
+      if (byId) return byId;
+    }
+    const displayNorm = (staffAccount?.displayName || '').trim().toLowerCase();
+    if (displayNorm) {
+      const byName = sourceTeachers.find((t) => t.name.trim().toLowerCase() === displayNorm);
+      if (byName) return byName;
+    }
+    const assignedIds = Array.isArray(staffAccount?.assignedClassIds) ? staffAccount!.assignedClassIds : [];
+    if (assignedIds.length > 0) {
+      const matchedClass = sourceClasses.find((c) => assignedIds.includes(c.id) && c.teacherId);
+      if (matchedClass) {
+        const byClass = sourceTeachers.find((t) => t.id === matchedClass.teacherId);
+        if (byClass) return byClass;
+      }
+    }
+    return null;
+  }, [isRealStaffLogin, sourceTeachers, sourceClasses, staffAccount]);
 
   const myClasses = useMemo(() => {
-    if (isRealStaffLogin) return sourceClasses;
-    return teacherProfile ? sourceClasses.filter((c) => c.teacherId === teacherProfile.id) : [];
-  }, [isRealStaffLogin, sourceClasses, teacherProfile]);
+    if (!isRealStaffLogin) {
+      return teacherProfile ? sourceClasses.filter((c) => c.teacherId === teacherProfile.id) : [];
+    }
+    const assignedSet = new Set(Array.isArray(staffAccount?.assignedClassIds) ? staffAccount!.assignedClassIds : []);
+    const resolvedTid = staffAccount?.teacherId || teacherProfile?.id || '';
+    return sourceClasses.filter(
+      (c) => assignedSet.has(c.id) || (Boolean(resolvedTid) && c.teacherId === resolvedTid),
+    );
+  }, [isRealStaffLogin, sourceClasses, staffAccount, teacherProfile]);
 
-  const myClassIds = useMemo(() => new Set(myClasses.map((c) => c.id)), [myClasses]);
+  const currentMonth = getSriLankaMonth();
+  const todaySl = getSriLankaDate();
 
-  const myStudents = useMemo(
-    () => sourceStudents.filter((s) => s.enrolledClassIds.some((id) => myClassIds.has(id))),
-    [sourceStudents, myClassIds],
+  const fullAnalytics = useMemo(
+    () =>
+      computeTeacherAnalytics({
+        teacherClasses: myClasses,
+        teacher: teacherProfile,
+        students: sourceStudents,
+        payments: sourcePayments,
+        invoices: sourceInvoices,
+        attendance: sourceAttendance,
+        month: currentMonth,
+      }),
+    [myClasses, teacherProfile, sourceStudents, sourcePayments, sourceInvoices, sourceAttendance, currentMonth],
   );
+
+  const scopedClasses = useMemo(
+    () => (filterClassId === 'All' ? myClasses : myClasses.filter((c) => c.id === filterClassId)),
+    [myClasses, filterClassId],
+  );
+
+  const myStudents = fullAnalytics.enrolledStudents;
+  const studentById = useMemo(() => new Map(myStudents.map((s) => [s.id, s])), [myStudents]);
 
   const myAttendance = useMemo(
     () =>
-      sourceAttendance.filter(
-        (a) => myClassIds.has(a.classId) && (filterClassId === 'All' || a.classId === filterClassId),
-      ),
-    [sourceAttendance, myClassIds, filterClassId],
+      filterClassId === 'All'
+        ? fullAnalytics.attendance
+        : fullAnalytics.attendance.filter((a) => a.classId === filterClassId),
+    [fullAnalytics.attendance, filterClassId],
   );
 
   const myPayments = useMemo(
     () =>
-      sourcePayments.filter(
-        (p) =>
-          p.status === 'completed' &&
-          p.classId &&
-          myClassIds.has(p.classId) &&
-          (filterClassId === 'All' || p.classId === filterClassId),
-      ),
-    [sourcePayments, myClassIds, filterClassId],
+      filterClassId === 'All'
+        ? fullAnalytics.payments
+        : fullAnalytics.payments.filter((p) => p.resolvedClassId === filterClassId),
+    [fullAnalytics.payments, filterClassId],
   );
-
-  const currentMonth = new Date().toISOString().slice(0, 7);
 
   // Attendance Line Chart Data (grouped by date, latest 10 active dates)
   const attendanceTrend = useMemo(() => {
@@ -139,7 +205,7 @@ export const TeacherDashboard: React.FC = () => {
     return myAttendance.filter((a) => {
       if (attStatusFilter !== 'All' && a.status !== attStatusFilter) return false;
       if (!q) return true;
-      const st = myStudents.find((s) => s.id === a.studentId);
+      const st = studentById.get(a.studentId);
       return (
         a.studentId.toLowerCase().includes(q) ||
         (st?.name.toLowerCase().includes(q) ?? false) ||
@@ -147,13 +213,13 @@ export const TeacherDashboard: React.FC = () => {
         a.date.includes(q)
       );
     });
-  }, [myAttendance, myStudents, attSearch, attStatusFilter]);
+  }, [myAttendance, studentById, attSearch, attStatusFilter]);
 
   const filteredPaymentLogs = useMemo(() => {
     const q = paySearch.trim().toLowerCase();
     return myPayments.filter((p) => {
       if (!q) return true;
-      const st = myStudents.find((s) => s.id === p.studentId);
+      const st = studentById.get(p.studentId);
       return (
         p.receiptNo.toLowerCase().includes(q) ||
         p.studentId.toLowerCase().includes(q) ||
@@ -161,24 +227,18 @@ export const TeacherDashboard: React.FC = () => {
         p.month.includes(q)
       );
     });
-  }, [myPayments, myStudents, paySearch]);
+  }, [myPayments, studentById, paySearch]);
 
   const unpaidCurrentMonthRows = useMemo(() => {
     const q = paySearch.trim().toLowerCase();
-    const todaySl = getSriLankaDate();
-    const targetClasses = filterClassId === 'All' ? myClasses : myClasses.filter((c) => c.id === filterClassId);
     const out: Array<{ studentId: string; studentName: string; phone: string; classId: string; classTitle: string; fee: number }> = [];
-    for (const cls of targetClasses) {
-      const enrolled = myStudents.filter((s) => s.enrolledClassIds.includes(cls.id));
+    for (const cls of scopedClasses) {
+      const enrolled = myStudents.filter((s) => (s.enrolledClassIds || []).includes(cls.id));
       for (const st of enrolled) {
         if (st.freeCard || (st.scholarshipDiscountPercent || 0) >= 100) continue;
         if (findActiveGatePass(st, cls.id, todaySl)) continue;
-        const paid = sourcePayments.some(
-          (p) =>
-            p.studentId === st.id &&
-            p.classId === cls.id &&
-            p.month === currentMonth &&
-            p.status === 'completed',
+        const paid = fullAnalytics.payments.some(
+          (p) => p.studentId === st.id && p.resolvedClassId === cls.id && p.month === currentMonth,
         );
         if (!paid) {
           if (q && !st.name.toLowerCase().includes(q) && !st.id.toLowerCase().includes(q) && !st.phone.toLowerCase().includes(q)) {
@@ -196,12 +256,12 @@ export const TeacherDashboard: React.FC = () => {
       }
     }
     return out;
-  }, [myClasses, myStudents, sourcePayments, filterClassId, currentMonth, paySearch]);
+  }, [scopedClasses, myStudents, fullAnalytics.payments, currentMonth, todaySl, paySearch]);
 
   const filteredMyStudents = useMemo(() => {
     const q = studentSearch.trim().toLowerCase();
     return myStudents.filter((s) => {
-      if (filterClassId !== 'All' && !s.enrolledClassIds.includes(filterClassId)) return false;
+      if (filterClassId !== 'All' && !(s.enrolledClassIds || []).includes(filterClassId)) return false;
       if (!q) return true;
       return (
         s.name.toLowerCase().includes(q) ||
@@ -293,7 +353,7 @@ export const TeacherDashboard: React.FC = () => {
             <>
               {teacherSection === 'overview' && (
                 <div className="space-y-6">
-                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
+                  <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 sm:gap-4">
                     <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 min-w-0">
                       <p className="text-[11px] sm:text-xs text-[#64748B] truncate">{tr('Assigned Classes')}</p>
                       <p className="text-lg sm:text-2xl font-bold font-mono-num text-[#10233F] mt-1">{myClasses.length}</p>
@@ -304,13 +364,67 @@ export const TeacherDashboard: React.FC = () => {
                     </div>
                     <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 min-w-0">
                       <p className="text-[11px] sm:text-xs text-[#64748B] truncate">{tr('Attendance Rate')}</p>
-                      <p className="text-lg sm:text-2xl font-bold font-mono-num text-[#15803D] mt-1">{attRate}%</p>
+                      <p className="text-lg sm:text-2xl font-bold font-mono-num text-[#15803D] mt-1">
+                        {myAttendance.length > 0 ? `${attRate}%` : '—'}
+                      </p>
                     </div>
                     <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 min-w-0">
+                      <p className="text-[11px] sm:text-xs text-[#64748B] truncate">{tr('Total Collected')}</p>
+                      <p className="text-base sm:text-xl font-bold font-mono-num text-[#15803D] mt-1 truncate">{formatLkr(totalCollected)}</p>
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 min-w-0 col-span-2 lg:col-span-1">
                       <p className="text-[11px] sm:text-xs text-[#64748B] truncate">{tr(`This Month Fees (${currentMonth})`)}</p>
-                      <p className="text-base sm:text-2xl font-bold font-mono-num text-[var(--theme-accent)] mt-1 truncate">{formatLkr(monthCollected)}</p>
+                      <p className="text-base sm:text-xl font-bold font-mono-num text-[var(--theme-accent)] mt-1 truncate">{formatLkr(monthCollected)}</p>
+                      {teacherProfile && filterClassId === 'All' && (
+                        <p className="text-[10px] text-[#64748B] font-mono-num mt-0.5 truncate">
+                          {tr('Est. Payout')}: {formatLkr(fullAnalytics.estimatedPayout)}
+                        </p>
+                      )}
                     </div>
                   </div>
+
+                  {/* Per-Class Summary: Collected Fees & Attendance */}
+                  {fullAnalytics.byClass.length > 0 && (
+                    <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-sm font-bold text-[#10233F]">{tr('Classes, Collected Fees & Attendance')}</h2>
+                        <span className="text-xs text-[#64748B] font-mono-num">{fullAnalytics.byClass.length} {tr(fullAnalytics.byClass.length === 1 ? 'class' : 'classes')}</span>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {fullAnalytics.byClass
+                          .filter((row) => filterClassId === 'All' || row.cls.id === filterClassId)
+                          .map((row) => (
+                            <div key={row.cls.id} className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-sm font-bold text-[#10233F] truncate">{row.cls.title}</p>
+                                  <p className="text-xs text-[#64748B]">{tr(row.cls.dayOfWeek)} · {row.cls.startTime}–{row.cls.endTime}</p>
+                                </div>
+                                <span className="text-xs font-mono-num font-bold text-[#10233F] shrink-0">
+                                  {row.enrolledCount}/{row.cls.capacity}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/70 text-xs">
+                                <div>
+                                  <p className="text-[10px] text-[#64748B]">{tr('Total Fees')}</p>
+                                  <p className="font-mono-num font-bold text-[#15803D]">{formatLkr(row.totalCollected)}</p>
+                                </div>
+                                <div>
+                                  <p className="text-[10px] text-[#64748B]">{tr('This Month')}</p>
+                                  <p className="font-mono-num font-bold text-[#10233F]">{formatLkr(row.monthCollected)}</p>
+                                </div>
+                                <div>
+                                  <p className="text-[10px] text-[#64748B]">{tr('Attendance')}</p>
+                                  <p className="font-mono-num font-bold text-[#15803D]">
+                                    {row.attendanceTotal > 0 ? `${row.attendanceRate}%` : '—'}
+                                  </p>
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Line Graphs for Attendance & Payments */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -473,7 +587,7 @@ export const TeacherDashboard: React.FC = () => {
                               p.date,
                               p.month,
                               myStudents.find((s) => s.id === p.studentId)?.name || p.studentId,
-                              myClasses.find((c) => c.id === p.classId)?.title || p.classId || '',
+                              myClasses.find((c) => c.id === p.resolvedClassId)?.title || p.resolvedClassId || '',
                               p.method,
                               p.amount,
                             ]),
@@ -494,7 +608,17 @@ export const TeacherDashboard: React.FC = () => {
                   </div>
 
                   {payViewMode === 'paid' ? (
-                    filteredPaymentLogs.length === 0 ? (
+                    <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs">
+                      <span className="font-semibold text-emerald-900">
+                        {tr('Total Collected')}: <strong className="font-mono-num">{formatLkr(totalCollected)}</strong>
+                      </span>
+                      <span className="font-semibold text-emerald-900">
+                        {tr('This Month')} ({currentMonth}): <strong className="font-mono-num">{formatLkr(monthCollected)}</strong>
+                      </span>
+                    </div>
+
+                    {filteredPaymentLogs.length === 0 ? (
                       <p className="text-xs text-[#64748B] py-8 text-center">{tr('No payment logs found for your assigned classes.')}</p>
                     ) : (
                       <div className="overflow-x-auto">
@@ -514,8 +638,8 @@ export const TeacherDashboard: React.FC = () => {
                               <tr key={p.id} className="hover:bg-slate-50">
                                 <td className="py-2.5 pr-3 font-mono-num font-bold text-[#10233F]">{p.receiptNo}</td>
                                 <td className="py-2.5 pr-3 font-mono-num">{p.date} · {p.month}</td>
-                                <td className="py-2.5 pr-3 font-semibold text-[#10233F]">{myStudents.find((s) => s.id === p.studentId)?.name || p.studentId}</td>
-                                <td className="py-2.5 pr-3 text-[#475569]">{myClasses.find((c) => c.id === p.classId)?.title || ''}</td>
+                                <td className="py-2.5 pr-3 font-semibold text-[#10233F]">{studentById.get(p.studentId)?.name || p.studentId}</td>
+                                <td className="py-2.5 pr-3 text-[#475569]">{myClasses.find((c) => c.id === p.resolvedClassId)?.title || ''}</td>
                                 <td className="py-2.5 pr-3 text-[#64748B]">{p.method}</td>
                                 <td className="py-2.5 text-right font-mono-num font-bold text-[#15803D]">{formatLkr(p.amount)}</td>
                               </tr>
@@ -523,7 +647,8 @@ export const TeacherDashboard: React.FC = () => {
                           </tbody>
                         </table>
                       </div>
-                    )
+                    )}
+                    </>
                   ) : unpaidCurrentMonthRows.length === 0 ? (
                     <p className="text-xs text-[#15803D] font-semibold py-8 text-center">{tr('All enrolled students have paid for this month!')}</p>
                   ) : (
@@ -554,23 +679,64 @@ export const TeacherDashboard: React.FC = () => {
               )}
 
               {teacherSection === 'classes' && (
-                myClasses.length === 0 ? (
-                  <EmptyState title="No assigned classes" description="Ask your Institution Owner to assign classes to your teacher login." />
+                fullAnalytics.byClass.length === 0 ? (
+                  <EmptyState title="No assigned classes" description="Ask your Institution Owner to link your teacher profile or assign classes to your teacher login." />
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {myClasses.map((c) => {
-                      const count = myStudents.filter((s) => s.enrolledClassIds.includes(c.id)).length;
-                      return (
-                        <div key={c.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
-                          <h2 className="text-base font-bold text-[#10233F]">{c.title}</h2>
-                          <p className="text-xs text-[#64748B]">{tr(c.dayOfWeek)} · {c.startTime}–{c.endTime} · {tr(c.mode)}</p>
-                          <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
-                            <span className="font-mono-num font-semibold text-[#10233F]">{count}/{c.capacity} students</span>
-                            <span className="font-mono-num font-bold text-[#15803D]">{formatLkr(c.monthlyFee)} / mo</span>
+                    {fullAnalytics.byClass.map((row) => (
+                      <div key={row.cls.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h2 className="text-base font-bold text-[#10233F] truncate">{row.cls.title}</h2>
+                            <p className="text-xs text-[#64748B]">{tr(row.cls.dayOfWeek)} · {row.cls.startTime}–{row.cls.endTime} · {tr(row.cls.mode)}</p>
+                          </div>
+                          <span className="font-mono-num font-bold text-xs text-[#10233F] bg-slate-100 px-2 py-0.5 rounded shrink-0">
+                            {formatLkr(row.cls.monthlyFee)} / mo
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-xs">
+                          <div>
+                            <p className="text-[10px] text-[#64748B]">{tr('Total Collected')}</p>
+                            <p className="font-mono-num font-bold text-[#15803D]">{formatLkr(row.totalCollected)}</p>
+                            <p className="text-[10px] text-[#64748B] font-mono-num">{row.paymentCount} {tr('receipts')}</p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] text-[#64748B]">{tr('This Month')}</p>
+                            <p className="font-mono-num font-bold text-[#10233F]">{formatLkr(row.monthCollected)}</p>
+                            <p className="text-[10px] text-[#64748B] font-mono-num">{row.enrolledCount}/{row.cls.capacity} {tr('students')}</p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] text-[#64748B]">{tr('Attendance')}</p>
+                            <p className="font-mono-num font-bold text-[#15803D]">
+                              {row.attendanceTotal > 0 ? `${row.attendanceRate}%` : '—'}
+                            </p>
+                            <p className="text-[10px] text-[#64748B] font-mono-num">{row.presentCount + row.lateCount}/{row.attendanceTotal}</p>
                           </div>
                         </div>
-                      );
-                    })}
+                        <div className="flex items-center gap-3 pt-1 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFilterClassId(row.cls.id);
+                              setTeacherSection('payments');
+                            }}
+                            className="font-bold text-[#15803D] hover:underline"
+                          >
+                            {tr('Payments')} →
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFilterClassId(row.cls.id);
+                              setTeacherSection('attendance');
+                            }}
+                            className="font-bold text-[#10233F] hover:underline"
+                          >
+                            {tr('Attendance')} →
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )
               )}
@@ -591,18 +757,40 @@ export const TeacherDashboard: React.FC = () => {
                     <p className="text-xs text-[#64748B] py-6 text-center">{tr('No students found.')}</p>
                   ) : (
                     <div className="divide-y divide-slate-100">
-                      {filteredMyStudents.map((s) => (
-                        <div key={s.id} className="py-3 flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-3 min-w-0">
-                            <Avatar src={s.photoUrl} name={s.name} size="sm" />
-                            <div className="min-w-0">
-                              <p className="text-xs font-bold text-[#10233F] truncate">{s.name}</p>
-                              <p className="text-[11px] font-mono-num text-[#64748B] truncate">{s.id} · {s.school} · {s.parentPhone}</p>
+                      {filteredMyStudents.map((s) => {
+                        const stClasses = scopedClasses.filter((c) => (s.enrolledClassIds || []).includes(c.id));
+                        const isFree = Boolean(s.freeCard || (s.scholarshipDiscountPercent || 0) >= 100);
+                        return (
+                          <div key={s.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <Avatar src={s.photoUrl} name={s.name} size="sm" />
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-[#10233F] truncate">{s.name}</p>
+                                <p className="text-[11px] font-mono-num text-[#64748B] truncate">{s.id} · {s.school} · {s.parentPhone}</p>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {stClasses.map((cls) => {
+                                const paid = fullAnalytics.payments.some(
+                                  (p) => p.studentId === s.id && p.resolvedClassId === cls.id && p.month === currentMonth,
+                                );
+                                const pass = findActiveGatePass(s, cls.id, todaySl);
+                                const badgeCls = paid || pass
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : isFree
+                                  ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                  : 'bg-red-50 text-red-700 border-red-200';
+                                return (
+                                  <span key={cls.id} className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${badgeCls}`}>
+                                    {cls.title}: {paid ? tr('Paid') : pass ? tr('Pass') : isFree ? tr('Free') : tr('Not Paid')}
+                                  </span>
+                                );
+                              })}
+                              <StatusLabel status={s.status} />
                             </div>
                           </div>
-                          <StatusLabel status={s.status} />
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

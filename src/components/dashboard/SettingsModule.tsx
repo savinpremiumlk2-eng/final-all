@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, ClipboardCheck, CreditCard, Printer, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
+import { AlertTriangle, Check, ClipboardCheck, CreditCard, Printer, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
 import { useApp } from '../../data/dataService';
 import { LanguageToggle, ThemePaletteGrid } from '../ui/ThemeLangControls';
 import { CARD_THEMES, type CardThemeId } from '../ui/StudentIdCard';
@@ -30,6 +30,8 @@ export const SettingsModule: React.FC = () => {
     setAutoPrintReceipts,
     markAttendanceOnPayment,
     setMarkAttendanceOnPayment,
+    ignoreNotPaid,
+    setIgnoreNotPaid,
     tr,
   } = useApp();
   const [draft, setDraft] = useState(db.settings);
@@ -390,6 +392,49 @@ export const SettingsModule: React.FC = () => {
             >
               <ClipboardCheck className="w-3.5 h-3.5" />
               {markAttendanceOnPayment ? tr('Enabled') : tr('Disabled')}
+            </button>
+          </div>
+
+          <div className="py-3.5 last:pb-0 flex items-center justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
+                  ignoreNotPaid
+                    ? 'border-amber-300 bg-amber-50 text-amber-700'
+                    : 'border-slate-200 bg-slate-50 text-[#64748B]'
+                }`}
+              >
+                <AlertTriangle className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-[#0F172A]">{tr('Ignore Not Paid (Mark Attendance Anyway)')}</p>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  {ignoreNotPaid
+                    ? tr('Unpaid students still show a NOT PAID warning alert, but attendance IS marked automatically.')
+                    : tr('Strictly block attendance marking for unpaid students unless they have a free card or day pass.')}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={ignoreNotPaid}
+              onClick={() => {
+                const next = !ignoreNotPaid;
+                setIgnoreNotPaid(next);
+                pushToast(
+                  `${tr('Ignore Not Paid')}: ${next ? tr('Enabled') : tr('Disabled')}`,
+                  next ? 'warning' : 'info',
+                );
+              }}
+              className={`shrink-0 inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-bold transition-colors min-h-[38px] ${
+                ignoreNotPaid
+                  ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                  : 'border-slate-300 bg-white text-[#475569] hover:bg-slate-50'
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              {ignoreNotPaid ? tr('Enabled') : tr('Disabled')}
             </button>
           </div>
         </div>

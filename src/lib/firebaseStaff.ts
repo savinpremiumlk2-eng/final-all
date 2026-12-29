@@ -395,9 +395,26 @@ export async function updateStaffLoginCloud(
     allowedEndTime?: string;
     preferredTheme?: ThemePreference;
     preferredLanguage?: Language;
+    displayName?: string;
+    teacherId?: string | null;
+    assignedClassIds?: string[];
   },
 ): Promise<CloudStaffAccount> {
   const next: CloudStaffAccount = { ...account };
+
+  let bindingDirty = false;
+  if (typeof patch.displayName === 'string' && patch.displayName.trim()) {
+    next.displayName = patch.displayName.trim().slice(0, 120);
+    bindingDirty = true;
+  }
+  if (patch.teacherId !== undefined) {
+    next.teacherId = patch.teacherId ? patch.teacherId.trim() : undefined;
+    bindingDirty = true;
+  }
+  if (Array.isArray(patch.assignedClassIds)) {
+    next.assignedClassIds = Array.from(new Set(patch.assignedClassIds.filter(Boolean)));
+    bindingDirty = true;
+  }
 
   if (patch.pinOrPassword && patch.pinOrPassword.trim().length >= 6) {
     const oldAuthUid = account.authUid;
@@ -534,6 +551,16 @@ export async function updateStaffLoginCloud(
     }
   }
 
+  if (bindingDirty && next.authUid) {
+    await updateDoc(doc(firestore, 'staffUsers', next.authUid), {
+      displayName: next.displayName,
+      assignedClassIds: next.assignedClassIds || [],
+      updatedAt: serverTimestamp(),
+    }).catch(() => {
+      // Fallback: ensure RBAC binding stays synced if doc exists
+    });
+  }
+
   await setDoc(doc(firestore, 'users', ownerUid, 'staffLogins', next.id), stripUndefined(next));
   return next;
 }
@@ -630,9 +657,25 @@ export async function lookupStaffIndexCloud(
   username: string,
   institutionCode?: string,
 ): Promise<StaffIndexEntry | null> {
-  const cleanUser = username.trim().toLowerCase();
-  if (!cleanUser) return null;
-  const cleanCode = (institutionCode || '').trim().toLowerCase();
+  const raw = username.trim();
+  if (!raw) return null;
+
+  let cleanUser = raw.toLowerCase();
+  let cleanCode = (institutionCode || '').trim().toLowerCase();
+
+  // Support optional "INSTCODE/username", "INSTCODE:username", or "INSTCODE__username" formats
+  const sepMatch = raw.match(/^([a-zA-Z0-9._-]+)\s*[/:]\s*([a-zA-Z0-9._-]+)$/);
+  if (sepMatch && !cleanCode) {
+    cleanCode = sepMatch[1].trim().toLowerCase();
+    cleanUser = sepMatch[2].trim().toLowerCase();
+  } else if (raw.includes('__') && !cleanCode) {
+    const parts = raw.split('__');
+    if (parts.length === 2 && parts[0] && parts[1]) {
+      cleanCode = parts[0].trim().toLowerCase();
+      cleanUser = parts[1].trim().toLowerCase();
+    }
+  }
+
   if (cleanCode) {
     const keyed = await getDoc(doc(firestore, 'staffIndex', toFirestoreDocId(`${cleanCode}__${cleanUser}`)));
     if (keyed.exists()) return keyed.data() as StaffIndexEntry;
